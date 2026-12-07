@@ -5,6 +5,7 @@
 #include "../d3d11/d3d11_texture.h"
 
 #include <algorithm>
+#include <atomic>
 
 namespace dxvk::ddi {
 
@@ -955,6 +956,150 @@ namespace dxvk::ddi {
   }
 
 
+  // The colour formats that DXGI calls floating point. DxvkFormatInfo names the integer sampled types only,
+  // so the type that the gamma rule of a Blt asks for is read here.
+  static bool IsFloatColorFormat(
+          VkFormat                          Format) {
+    switch (Format) {
+      case VK_FORMAT_R16_SFLOAT:
+      case VK_FORMAT_R16G16_SFLOAT:
+      case VK_FORMAT_R16G16B16_SFLOAT:
+      case VK_FORMAT_R16G16B16A16_SFLOAT:
+      case VK_FORMAT_R32_SFLOAT:
+      case VK_FORMAT_R32G32_SFLOAT:
+      case VK_FORMAT_R32G32B32_SFLOAT:
+      case VK_FORMAT_R32G32B32A32_SFLOAT:
+      case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+      case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        return true;
+
+      default:
+        return false;
+    }
+  }
+
+
+  // The part of the gamma rule that a Blt could not do
+  enum class BltGammaGap {
+    None,
+    NoSrgbForm,   // the integer format has no sRGB form in Vulkan
+    NoSrgbView,   // the image of the integer format does not allow a view of its sRGB form
+  };
+
+
+  struct BltViewFormats {
+    VkFormat    src = VK_FORMAT_UNDEFINED;
+    VkFormat    dst = VK_FORMAT_UNDEFINED;
+    BltGammaGap gap = BltGammaGap::None;
+  };
+
+
+  // The view formats of a Blt between two colour images, by the gamma rule of the DXGI contract. The rule is
+  // in the remarks of BltDXGI, Blt1DXGI and PresentDXGI (DXGI_DDI_BASE_FUNCTIONS and
+  // DXGI1_2_DDI_BASE_FUNCTIONS, dxgiddi.h):
+  //  - A Blt from a floating-point format to an integer format encodes gamma into the result.
+  //  - A Blt from an integer format to a floating-point format removes the gamma.
+  //  - A Blt of sRGB content to a destination that is not sRGB moves the content unchanged. Thus the stored
+  //    values move unchanged between two integer formats, sRGB or not.
+  // A view of an sRGB format decodes on a read and encodes on a write, and a view of the plain format does
+  // neither. So the integer side of a Blt with a floating-point format gets the sRGB form of its format, and
+  // two integer formats get views of one kind: plain if both images allow it, otherwise sRGB.
+  // Vulkan has an sRGB form for some 8-bit formats only. If the integer side of a Blt with a floating-point
+  // format has none, or its image does not allow that view, the two views keep the formats of the images:
+  // the values move without the gamma step, and the gap is named for the log.
+  // False: two integer formats, one of them sRGB, whose images allow no views of one kind.
+  static bool GetBltViewFormats(
+    const Rc<DxvkImage>&                    Src,
+    const Rc<DxvkImage>&                    Dst,
+          BltViewFormats&                   Formats) {
+    struct Side {
+      VkFormat format      = VK_FORMAT_UNDEFINED;
+      VkFormat plain       = VK_FORMAT_UNDEFINED; // the view that moves stored values, if the image allows it
+      VkFormat srgb        = VK_FORMAT_UNDEFINED; // the view that decodes and encodes, if the image allows it
+      bool     isSrgb      = false;
+      bool     isFloat     = false;
+      bool     hasSrgbForm = false;
+    };
+
+    auto describe = [] (const Rc<DxvkImage>& Image) {
+      Side side;
+      side.format  = Image->info().format;
+      side.isSrgb  = lookupFormatInfo(side.format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+      side.isFloat = IsFloatColorFormat(side.format);
+
+      // The plain and the sRGB format, or VK_FORMAT_UNDEFINED two times for a format without an sRGB form
+      auto pair = vk::getSrgbFormatPair(side.format);
+
+      VkFormat plain = side.isSrgb ? pair.first : side.format;
+      VkFormat srgb  = side.isSrgb ? side.format : pair.second;
+
+      side.hasSrgbForm = srgb != VK_FORMAT_UNDEFINED;
+
+      if (plain != VK_FORMAT_UNDEFINED && Image->isViewCompatible(plain))
+        side.plain = plain;
+
+      if (srgb != VK_FORMAT_UNDEFINED && Image->isViewCompatible(srgb))
+        side.srgb = srgb;
+
+      return side;
+    };
+
+    Side src = describe(Src);
+    Side dst = describe(Dst);
+
+    Formats.src = src.format;
+    Formats.dst = dst.format;
+    Formats.gap = BltGammaGap::None;
+
+    if (src.isFloat != dst.isFloat) {
+      const Side& integer = src.isFloat ? dst : src;
+      VkFormat&   view    = src.isFloat ? Formats.dst : Formats.src;
+
+      if (integer.srgb != VK_FORMAT_UNDEFINED)
+        view = integer.srgb;
+      else
+        Formats.gap = integer.hasSrgbForm ? BltGammaGap::NoSrgbView : BltGammaGap::NoSrgbForm;
+
+      return true;
+    }
+
+    if (src.isSrgb == dst.isSrgb)
+      return true;
+
+    if (src.plain != VK_FORMAT_UNDEFINED && dst.plain != VK_FORMAT_UNDEFINED) {
+      Formats.src = src.plain;
+      Formats.dst = dst.plain;
+      return true;
+    }
+
+    if (src.srgb != VK_FORMAT_UNDEFINED && dst.srgb != VK_FORMAT_UNDEFINED) {
+      Formats.src = src.srgb;
+      Formats.dst = dst.srgb;
+      return true;
+    }
+
+    return false;
+  }
+
+
+  // A present can meet a gap at each frame, so each kind of gap gets a few lines in the life of the process
+  static void ReportBltGammaGap(
+          BltGammaGap                       Gap,
+          VkFormat                          SrcFormat,
+          VkFormat                          DstFormat) {
+    static std::atomic<uint32_t> s_reports[2] = { };
+    std::atomic<uint32_t>& reports = s_reports[Gap == BltGammaGap::NoSrgbView ? 1u : 0u];
+
+    if (reports.load(std::memory_order_relaxed) >= 4u || reports.fetch_add(1u, std::memory_order_relaxed) >= 4u)
+      return;
+
+    Logger::warn(str::format("amdgpu_wddm_dxvk: Blt: ", SrcFormat, " to ", DstFormat, " without the gamma step: ",
+      Gap == BltGammaGap::NoSrgbView
+        ? "the image of the integer format does not allow a view of its sRGB form"
+        : "the integer format has no sRGB form"));
+  }
+
+
   HRESULT STDMETHODCALLTYPE Bc250DxvkDevice::Blt(
     const BC250_DXVK_BLT*                   pBlt) {
     if (!pBlt)
@@ -1082,26 +1227,19 @@ namespace dxvk::ddi {
     if ((srcIsInteger || dstIsInteger) && srcFormat != dstFormat)
       return E_INVALIDARG;
 
-    // Between an sRGB and a UNORM surface, encoded values move unchanged, as in a copy between the two. Both
-    // sides get views of the same encoding: plain if both images allow it, otherwise sRGB.
-    bool srcIsSrgb = srcInfo->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
-    bool dstIsSrgb = dstInfo->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+    // The views carry the gamma rule of a Blt: each side is read or written through the format that the rule gives
+    BltViewFormats views;
 
-    if (srcIsSrgb != dstIsSrgb) {
-      auto srcPair = vk::getSrgbFormatPair(srcFormat);
-      auto dstPair = vk::getSrgbFormatPair(dstFormat);
-
-      if (src->isViewCompatible(srcPair.first) && dst->isViewCompatible(dstPair.first)) {
-        srcFormat = srcPair.first;
-        dstFormat = dstPair.first;
-      } else if (src->isViewCompatible(srcPair.second) && dst->isViewCompatible(dstPair.second)) {
-        srcFormat = srcPair.second;
-        dstFormat = dstPair.second;
-      } else {
-        Logger::err(str::format("amdgpu_wddm_dxvk: Blt: no common encoding for ", srcFormat, " and ", dstFormat));
-        return E_INVALIDARG;
-      }
+    if (!GetBltViewFormats(src, dst, views)) {
+      Logger::err(str::format("amdgpu_wddm_dxvk: Blt: no common encoding for ", srcFormat, " and ", dstFormat));
+      return E_INVALIDARG;
     }
+
+    if (views.gap != BltGammaGap::None)
+      ReportBltGammaGap(views.gap, srcFormat, dstFormat);
+
+    srcFormat = views.src;
+    dstFormat = views.dst;
 
     auto getFeatures = [this] (VkFormat Format, VkImageTiling Tiling) {
       DxvkFormatFeatures features = m_dxvkDevice->getFormatFeatures(Format);

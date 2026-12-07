@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -4976,6 +4977,378 @@ int main(int argc, char** argv) {
     }
 
     CheckHr(engine->WaitForResourceIdle(rt.Get()), "WaitForResourceIdle after the Blt checks");
+  }
+
+  // ---- BD-440: Blt between a 10-bit or a half-float surface and an 8-bit surface ----
+  // A windowed present of a blt-model back buffer ends in a Blt of this kind. The source has the format of the
+  // swap chain, and the destination is the 8-bit surface that the compositor reads. The DXGI contract
+  // (DXGI_DDI_ARG_BLT, dxgiddi.h): a conversion from a floating-point format to an integer format encodes
+  // gamma into the result, the reverse conversion removes it, and two integer formats exchange their stored
+  // values. The cases run two times: on images with the tiling of GetImageCreateInfo, and on LINEAR images, as
+  // the shell makes a back buffer and the shadow that it presents.
+  {
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ctx1;
+    Microsoft::WRL::ComPtr<IBc250DxvkDevice2> engine2;
+    CheckHr(ctx.As(&ctx1), "QueryInterface ID3D11DeviceContext1 (format Blt)");
+    CheckHr(engine->QueryInterface(IID_PPV_ARGS(&engine2)), "QueryInterface IBc250DxvkDevice2 (format Blt)");
+
+    struct Surface {
+      DXGI_FORMAT                                    format    = DXGI_FORMAT_UNKNOWN;
+      UINT                                           size      = 0u;
+      bool                                           supported = false;
+      VkImage                                        image     = VK_NULL_HANDLE;
+      VkDeviceMemory                                 memory    = VK_NULL_HANDLE;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D>        texture;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D>        staging;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+    };
+
+    // False for a failure. An image that the adapter does not have with this tiling is not a failure: the
+    // surface stays unsupported, and each case that needs it says so.
+    auto create = [&] (Surface& s, DXGI_FORMAT format, UINT size, VkImageTiling tiling) {
+      D3D11_TEXTURE2D_DESC1 desc = { };
+      desc.Width      = size;
+      desc.Height     = size;
+      desc.MipLevels  = 1u;
+      desc.ArraySize  = 1u;
+      desc.Format     = format;
+      desc.SampleDesc = { 1u, 0u };
+      desc.Usage      = D3D11_USAGE_DEFAULT;
+      desc.BindFlags  = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+      s.format = format;
+      s.size   = size;
+
+      VkImageCreateInfo info = { };
+
+      if (!engine2 || FAILED(engine->GetImageCreateInfo(&desc, &info)))
+        return false;
+
+      info.tiling = tiling;
+
+      VkImageFormatProperties props = { };
+
+      if (vk.getPhysicalDeviceImageFormatProperties(physDev, info.format, info.imageType,
+          info.tiling, info.usage, info.flags, &props) != VK_SUCCESS) {
+        std::printf("      format Blt: no image of DXGI format %u with tiling %d on this adapter\n",
+          unsigned(format), int(tiling));
+        return true;
+      }
+
+      if (vk.createImage(device, &info, nullptr, &s.image) != VK_SUCCESS)
+        return false;
+
+      VkMemoryRequirements req = { };
+      vk.getImageMemoryRequirements(device, s.image, &req);
+
+      uint32_t type = ~0u;
+
+      for (uint32_t m = 0u; m < memProps.memoryTypeCount && type == ~0u; m++) {
+        if ((req.memoryTypeBits & (1u << m))
+         && (memProps.memoryTypes[m].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+          type = m;
+      }
+
+      VkMemoryAllocateInfo alloc = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+      alloc.allocationSize  = req.size;
+      alloc.memoryTypeIndex = type;
+
+      D3D11_TEXTURE2D_DESC stagingDesc = { };
+      stagingDesc.Width          = size;
+      stagingDesc.Height         = size;
+      stagingDesc.MipLevels      = 1u;
+      stagingDesc.ArraySize      = 1u;
+      stagingDesc.Format         = format;
+      stagingDesc.SampleDesc     = { 1u, 0u };
+      stagingDesc.Usage          = D3D11_USAGE_STAGING;
+      stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+      s.supported = type != ~0u
+        && vk.allocateMemory(device, &alloc, nullptr, &s.memory) == VK_SUCCESS
+        && vk.bindImageMemory(device, s.image, s.memory, 0u) == VK_SUCCESS
+        && SUCCEEDED(engine2->CreateTexture2DFromImage2(&desc, &info, s.image, &s.texture))
+        && SUCCEEDED(d3d->CreateTexture2D(&stagingDesc, nullptr, &s.staging))
+        && SUCCEEDED(d3d->CreateRenderTargetView(s.texture.Get(), nullptr, &s.rtv));
+      return s.supported;
+    };
+
+    auto halfToFloat = [] (uint16_t h) {
+      const int exponent = (h >> 10) & 0x1f;
+      const int mantissa = h & 0x3ff;
+      const float value = exponent
+        ? std::ldexp(float(mantissa | 0x400), exponent - 25)
+        : std::ldexp(float(mantissa), -24);
+      return (h & 0x8000) ? -value : value;
+    };
+
+    // The stored red, green and blue of one texel, each as a fraction of the full scale of the format.
+    // A half-float texel gives its values as they are.
+    auto stored = [&] (Surface& s, UINT x, UINT y) {
+      std::array<float, 3> result = { -1.0f, -1.0f, -1.0f };
+      D3D11_MAPPED_SUBRESOURCE m = { };
+      ctx->CopyResource(s.staging.Get(), s.texture.Get());
+
+      if (FAILED(ctx->Map(s.staging.Get(), 0u, D3D11_MAP_READ, 0u, &m)))
+        return result;
+
+      const uint8_t* row = static_cast<const uint8_t*>(m.pData) + y * m.RowPitch;
+
+      switch (s.format) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: {
+          const uint8_t* p = row + x * 4u;
+          result = { p[2] / 255.0f, p[1] / 255.0f, p[0] / 255.0f };
+        } break;
+
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: {
+          const uint8_t* p = row + x * 4u;
+          result = { p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f };
+        } break;
+
+        case DXGI_FORMAT_R10G10B10A2_UNORM: {
+          uint32_t v = 0u;
+          std::memcpy(&v, row + x * 4u, sizeof(v));
+          result = { (v & 0x3ffu) / 1023.0f, ((v >> 10u) & 0x3ffu) / 1023.0f, ((v >> 20u) & 0x3ffu) / 1023.0f };
+        } break;
+
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+          uint16_t h[4] = { };
+          std::memcpy(h, row + x * 8u, sizeof(h));
+          result = { halfToFloat(h[0]), halfToFloat(h[1]), halfToFloat(h[2]) };
+        } break;
+
+        default:
+          break;
+      }
+
+      ctx->Unmap(s.staging.Get(), 0u);
+      return result;
+    };
+
+    // Three colour quadrants and a grey one. The first quadrant of a half-float source is brighter than 1.0.
+    auto fill = [&] (Surface& s, const float colors[4][4]) {
+      const LONG h = LONG(s.size / 2u), f = LONG(s.size);
+      const D3D11_RECT quads[3] = { { 0, 0, h, h }, { h, 0, f, h }, { 0, h, h, f } };
+
+      ctx->ClearRenderTargetView(s.rtv.Get(), colors[3]);
+
+      for (UINT i = 0u; i < 3u; i++)
+        ctx1->ClearView(s.rtv.Get(), colors[i], &quads[i], 1u);
+    };
+
+    auto clamp01 = [] (float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
+    auto encode  = [] (float v) { return v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f; };
+    auto decode  = [] (float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); };
+
+    // 0.012 is three steps of an 8-bit channel
+    auto near3 = [] (std::array<float, 3> a, std::array<float, 3> b) {
+      return std::fabs(a[0] - b[0]) <= 0.012f && std::fabs(a[1] - b[1]) <= 0.012f && std::fabs(a[2] - b[2]) <= 0.012f;
+    };
+
+    const float linearFill[4][4] = { { 2.0f, 0.25f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f, 1.0f }, { 0.5f, 0.5f, 0.5f, 1.0f } };
+    const float storedFill[4][4] = { { 1.0f, 0.25f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f, 1.0f }, { 0.5f, 0.5f, 0.5f, 1.0f } };
+    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+    constexpr UINT SourceSize = 32u, DestinationSize = 64u;
+
+    // Sources: [0] 10-bit, [1] half-float, [2] 8-bit, [3] 8-bit sRGB. Destinations: [0] 8-bit, [1] 8-bit sRGB,
+    // [2] 10-bit, [3] half-float
+    const DXGI_FORMAT sourceFormats[4] = { DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+      DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB };
+    const DXGI_FORMAT destinationFormats[4] = { DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+      DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT };
+
+    auto runCases = [&] (Surface* sources, Surface* destinations, const std::string& tiling, bool drawable) {
+      // The reader and the fill, on values that the test wrote. The grey is 512 of 1023, 128 of 255 and the half
+      // 0.5, and 188 of 255 in the sRGB source, whose render target view encodes the 0.5 of the fill.
+      const float (*fills[4])[4] = { storedFill, linearFill, storedFill, storedFill };
+      const float greys[4] = { 0.5f, 0.5f, 0.5f, encode(0.5f) };
+      const float seconds[4] = { 0.25f, 0.25f, 0.25f, encode(0.25f) };
+      bool pattern = true;
+
+      for (UINT i = 0u; i < 4u; i++) {
+        if (!sources[i].supported)
+          continue;
+
+        fill(sources[i], fills[i]);
+
+        const auto first = stored(sources[i], 8u, 8u), grey = stored(sources[i], 24u, 24u);
+        std::printf("      format Blt source of DXGI format %u, %s: first quadrant %.3f,%.3f,%.3f, grey %.4f\n",
+          unsigned(sources[i].format), tiling.c_str(), first[0], first[1], first[2], grey[0]);
+        pattern = pattern && near3(grey, { greys[i], greys[i], greys[i] })
+          && near3(first, { fills[i][0][0], seconds[i], 0.0f });
+      }
+
+      Check(pattern, (tiling + ": format Blt sources hold the pattern that the test wrote").c_str());
+
+      // Gap: the format that would carry the gamma does not exist, so only the quadrants whose values are 0.0
+      // and 1.0 are compared. These values are the same with and without gamma.
+      enum Rule : UINT { Same, Encode, Decode, Gap };
+
+      // otherView: the rule reads or writes one of the two images through a view of another format than the
+      // image's. Such a Blt draws into the destination.
+      struct Case {
+        UINT        source;
+        UINT        destination;
+        Rule        rule;
+        bool        otherView;
+        const char* name;
+      };
+
+      const Case cases[] = {
+        { 0u, 0u, Same,   false, "R10G10B10A2_UNORM to B8G8R8A8_UNORM: the stored values move unchanged" },
+        { 0u, 1u, Same,   true,  "R10G10B10A2_UNORM to B8G8R8A8_UNORM_SRGB: the stored values move unchanged" },
+        { 1u, 0u, Encode, true,  "R16G16B16A16_FLOAT to B8G8R8A8_UNORM: the result has gamma" },
+        { 1u, 1u, Encode, false, "R16G16B16A16_FLOAT to B8G8R8A8_UNORM_SRGB: the result has gamma" },
+        { 2u, 2u, Same,   false, "B8G8R8A8_UNORM to R10G10B10A2_UNORM: the stored values move unchanged" },
+        { 2u, 3u, Decode, true,  "B8G8R8A8_UNORM to R16G16B16A16_FLOAT: the result is linear" },
+        { 3u, 2u, Same,   true,  "R8G8B8A8_UNORM_SRGB to R10G10B10A2_UNORM: the stored values move unchanged" },
+        { 3u, 3u, Decode, false, "R8G8B8A8_UNORM_SRGB to R16G16B16A16_FLOAT: the result is linear" },
+        { 1u, 2u, Gap,    false, "R16G16B16A16_FLOAT to R10G10B10A2_UNORM: the Blt completes, 0.0 and 1.0 arrive" },
+      };
+
+      for (const Case& c : cases) {
+        Surface& src = sources[c.source];
+        Surface& dst = destinations[c.destination];
+
+        if (!src.supported || !dst.supported) {
+          std::printf("      format Blt, %s: NOT RUN, the adapter has no image for it (%s)\n", tiling.c_str(), c.name);
+          continue;
+        }
+
+        // An adapter that cannot draw into an image of this tiling cannot do a Blt through another view. The
+        // engine then refuses the Blt and leaves the destination as it is. The case is not proven on such an adapter.
+        if (c.otherView && !drawable) {
+          BC250_DXVK_BLT refused = { };
+          refused.Destination     = dst.texture.Get();
+          refused.Source          = src.texture.Get();
+          refused.Rotation        = DXGI_MODE_ROTATION_IDENTITY;
+          refused.DestinationRect = { 16, 16, 48, 48 };
+          refused.Flags           = BC250_DXVK_BLT_CONVERT;
+
+          ctx->ClearRenderTargetView(dst.rtv.Get(), black);
+          const HRESULT hr = engine->Blt(&refused);
+          std::printf("      format Blt, %s: REFUSED hr 0x%08lx, this adapter cannot draw into such an image; NOT PROVEN here (%s)\n",
+            tiling.c_str(), static_cast<unsigned long>(hr), c.name);
+          Check(hr == E_INVALIDARG && near3(stored(dst, 32u, 32u), { 0.0f, 0.0f, 0.0f }),
+            (tiling + ", the adapter cannot draw into such an image: the Blt is refused and writes nothing, " + c.name).c_str());
+          continue;
+        }
+
+        // The middle of each source quadrant, and the value that the rule gives for it
+        const UINT centres[4][2] = { { 8u, 8u }, { 24u, 8u }, { 8u, 24u }, { 24u, 24u } };
+        const UINT begin = c.rule == Gap ? 1u : 0u, end = c.rule == Gap ? 3u : 4u;
+        std::array<float, 3> expected[4];
+
+        for (UINT i = 0u; i < 4u; i++) {
+          expected[i] = stored(src, centres[i][0], centres[i][1]);
+
+          for (float& v : expected[i])
+            v = c.rule == Encode ? encode(clamp01(v)) : c.rule == Decode ? decode(v) : clamp01(v);
+        }
+
+        BC250_DXVK_BLT blt = { };
+        blt.Destination = dst.texture.Get();
+        blt.Source      = src.texture.Get();
+        blt.Rotation    = DXGI_MODE_ROTATION_IDENTITY;
+
+        // Unscaled, into the middle of the destination: destination (16 + x, 16 + y) is source (x, y)
+        ctx->ClearRenderTargetView(dst.rtv.Get(), black);
+        blt.DestinationRect = { 16, 16, 48, 48 };
+        blt.Flags           = BC250_DXVK_BLT_CONVERT;
+
+        HRESULT hr = engine->Blt(&blt);
+        bool moved = SUCCEEDED(hr);
+
+        for (UINT i = begin; i < end && moved; i++)
+          moved = near3(stored(dst, 16u + centres[i][0], 16u + centres[i][1]), expected[i]);
+
+        const auto grey = SUCCEEDED(hr) ? stored(dst, 40u, 40u) : std::array<float, 3>{ -1.0f, -1.0f, -1.0f };
+        std::printf("      format Blt, %s, unscaled: hr 0x%08lx, grey %.4f against %.4f (%s)\n", tiling.c_str(),
+          static_cast<unsigned long>(hr), grey[0], expected[3][0], c.name);
+        Check(moved && near3(stored(dst, 4u, 4u), { 0.0f, 0.0f, 0.0f }), (tiling + ", unscaled Blt, " + c.name).c_str());
+
+        // Stretched and presenting, onto the whole destination: destination (x, y) is source (x / 2, y / 2)
+        ctx->ClearRenderTargetView(dst.rtv.Get(), black);
+        blt.DestinationRect = { 0, 0, LONG(DestinationSize), LONG(DestinationSize) };
+        blt.Flags           = BC250_DXVK_BLT_STRETCH | BC250_DXVK_BLT_CONVERT | BC250_DXVK_BLT_PRESENT;
+
+        hr    = engine->Blt(&blt);
+        moved = SUCCEEDED(hr);
+
+        for (UINT i = begin; i < end && moved; i++)
+          moved = near3(stored(dst, 2u * centres[i][0], 2u * centres[i][1]), expected[i]);
+
+        std::printf("      format Blt, %s, stretched: hr 0x%08lx (%s)\n", tiling.c_str(),
+          static_cast<unsigned long>(hr), c.name);
+        Check(moved, (tiling + ", stretched Blt, " + c.name).c_str());
+      }
+    };
+
+    struct Tiling {
+      VkImageTiling tiling;
+      const char*   name;
+    };
+
+    const Tiling tilings[] = { { VK_IMAGE_TILING_OPTIMAL, "OPTIMAL images" }, { VK_IMAGE_TILING_LINEAR, "LINEAR images" } };
+
+    for (const Tiling& t : tilings) {
+      // What the adapter does with the formats of the cases in this tiling. A Blt through a view of another
+      // format than the image's draws into the destination and samples the source.
+      const VkFormat viewFormats[] = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB };
+      bool drawable = true;
+
+      for (VkFormat format : viewFormats) {
+        VkFormatProperties properties = { };
+        vk.getPhysicalDeviceFormatProperties(physDev, format, &properties);
+
+        const VkFormatFeatureFlags features = t.tiling == VK_IMAGE_TILING_LINEAR
+          ? properties.linearTilingFeatures : properties.optimalTilingFeatures;
+        std::printf("      format Blt, %s: VkFormat %d has sampled image %u, colour attachment %u, blit source %u, blit destination %u\n",
+          t.name, int(format), unsigned((features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0u),
+          unsigned((features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0u),
+          unsigned((features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0u),
+          unsigned((features & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0u));
+        drawable = drawable && (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+          && (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+      }
+
+      if (!drawable)
+        std::printf("      format Blt, %s: this adapter cannot draw into such images, so each Blt through another view is refused\n", t.name);
+
+      Surface sources[4], destinations[4];
+      bool created = true;
+
+      for (UINT i = 0u; i < 4u; i++) {
+        created = create(sources[i], sourceFormats[i], SourceSize, t.tiling) && created;
+        created = create(destinations[i], destinationFormats[i], DestinationSize, t.tiling) && created;
+      }
+
+      Check(created, (std::string(t.name) + ": format Blt surfaces, each with a staging texture and a render target view").c_str());
+
+      if (created)
+        runCases(sources, destinations, t.name, drawable);
+
+      for (Surface* set : { sources, destinations }) {
+        for (UINT i = 0u; i < 4u; i++) {
+          Surface& s = set[i];
+          s.rtv.Reset();
+          s.staging.Reset();
+
+          if (s.texture)
+            engine->WaitForResourceIdle(s.texture.Get());
+
+          s.texture.Reset();
+
+          if (s.image)
+            vk.destroyImage(device, s.image, nullptr);
+
+          if (s.memory)
+            vk.freeMemory(device, s.memory, nullptr);
+        }
+      }
+    }
   }
 
   // ---- a runtime image with the shell's own tiling (ABI 1.2): LINEAR, as the shell allocates surfaces ----
