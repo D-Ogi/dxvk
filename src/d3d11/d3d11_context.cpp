@@ -3469,16 +3469,15 @@ namespace dxvk {
   template<typename ContextType>
   void D3D11CommonContext<ContextType>::ApplyRasterizerSampleCount() {
     D3D11SpecData specData = {};
-    specData.sampleCount = m_state.om.sampleCount;
+    specData.sampleCount = m_state.rs.state
+      ? m_state.rs.state->Desc().ForcedSampleCount
+      : 0u;
 
-    if (unlikely(!specData.sampleCount)) {
-      specData.sampleCount = m_state.rs.state
-        ? m_state.rs.state->Desc().ForcedSampleCount
-        : 0u;
+    if (!specData.sampleCount)
+      specData.sampleCount = m_state.om.sampleCount;
 
-      if (!specData.sampleCount)
-        specData.sampleCount = 1u;
-    }
+    if (!specData.sampleCount)
+      specData.sampleCount = 1u;
 
     EmitCs([
       cSpecData = specData

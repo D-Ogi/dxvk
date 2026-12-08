@@ -158,6 +158,7 @@ namespace dxvk {
     ExportsPosition,
     ExportsLayer,
     ExportsViewport,
+    ExportsDepth,
     ExportsStencilRef,
     ExportsSampleMask,
     UsesFragmentCoverage,

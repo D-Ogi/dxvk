@@ -657,6 +657,10 @@ namespace dxvk {
           m_metadata.flags.set(DxvkShaderFlag::ExportsSampleMask);
         } break;
 
+        case dxbc_spv::ir::BuiltIn::eDepth: {
+          m_metadata.flags.set(DxvkShaderFlag::ExportsDepth);
+        } break;
+
         case dxbc_spv::ir::BuiltIn::eStencilRef: {
           m_metadata.flags.set(DxvkShaderFlag::ExportsStencilRef);
         } break;

@@ -207,6 +207,12 @@ namespace dxvk {
 
         case spv::OpExecutionMode: {
           switch (spv::ExecutionMode(ins.arg(2u))) {
+            case spv::ExecutionModeDepthReplacing:
+            case spv::ExecutionModeDepthGreater:
+            case spv::ExecutionModeDepthLess: {
+              m_metadata.flags.set(DxvkShaderFlag::ExportsDepth);
+            } break;
+
             case spv::ExecutionModeStencilRefReplacingEXT: {
               m_metadata.flags.set(DxvkShaderFlag::ExportsStencilRef);
             } break;

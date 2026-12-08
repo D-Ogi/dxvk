@@ -56,6 +56,14 @@ namespace dxvk {
     }
 
     /**
+     * \brief Queries PS-specified stencil reference support
+     * \returns \c TRUE if pixel shaders can export SV_StencilRef
+     */
+    BOOL GetPSSpecifiedStencilRefSupported() const {
+      return m_d3d11Options2.PSSpecifiedStencilRefSupported;
+    }
+
+    /**
      * \brief Tests maximum supported feature level
      *
      * \param [in] Device DXVK device

@@ -2189,7 +2189,7 @@ namespace dxvk {
           const auto& dst = op.getDst(0u);
 
           if (dst.getRegisterType() == dxbc_spv::dxbc::RegisterType::eStencilRef) {
-            if (m_deviceFeatures.GetConservativeRasterizationTier() < D3D11_CONSERVATIVE_RASTERIZATION_TIER_2) {
+            if (!m_deviceFeatures.GetPSSpecifiedStencilRefSupported()) {
               Logger::warn(str::format("D3D11: ", ShaderKey.toString(), ": Shader exports stencil reference, but feature is not supported."));
               return E_INVALIDARG;
             }

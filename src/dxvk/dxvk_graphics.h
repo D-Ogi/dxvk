@@ -9,6 +9,7 @@
 #include "dxvk_renderpass.h"
 #include "dxvk_shader.h"
 #include "dxvk_stats.h"
+#include "dxvk_tir.h"
 
 namespace dxvk {
   
@@ -121,6 +122,11 @@ namespace dxvk {
     std::array<VkFormat,                            MaxNumRenderTargets> rtColorFormats = { };
 
     VkImageAspectFlags                              feedbackLoop = 0u;
+    Bc250TirPipelineInfo                            tirInfo      = { };
+
+    bool isTirActive() const {
+      return tirInfo.forcedSamples != 0u;
+    }
 
     bool eq(const DxvkGraphicsPipelineFragmentOutputState& other) const;
 

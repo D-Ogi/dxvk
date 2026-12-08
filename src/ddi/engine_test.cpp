@@ -462,7 +462,52 @@ namespace {
     return HookVkClassified(name, g_realGetDeviceProcAddr(device, name));
   }
 
+  // BD-452: optional host-side probe for the private BC-250 TIR pipeline contract.
+  // Off by default so the main device proves no private struct is chained on standard drivers / VVL;
+  // enabled only for the dedicated TIR contract verification device.
+  constexpr VkStructureType kBc250TirStructureType = static_cast<VkStructureType>(0x7fbc2503u);
+
+  struct TestBc250TirPipelineInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        revision;
+    uint32_t        forcedSamples;
+    uint32_t        outputSamples;
+    uint32_t        outputMask;
+  };
+
+  struct TirCapture {
+    uint32_t                           revision             = 0u;
+    uint32_t                           forcedSamples        = 0u;
+    uint32_t                           outputSamples        = 0u;
+    uint32_t                           outputMask           = 0u;
+    bool                               isLibrary            = false;
+    bool                               isLinked             = false;
+    VkSampleCountFlagBits              rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkConservativeRasterizationModeEXT conservativeMode     = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+    uint32_t                           colorAttachmentCount = 0u;
+    bool                               hasDepthOrStencil    = false;
+  };
+
+  bool                     g_advertiseTirContract = false;
+  std::atomic<uint32_t>    g_tirQueryCalls        { 0u };
+  std::atomic<uint32_t>    g_tirStructsSeen       { 0u };
+  std::mutex               g_tirMutex;
+  std::vector<TirCapture>  g_tirCaptures;
+
+  VkResult VKAPI_CALL FakeBc250TirQuery(VkPhysicalDevice physicalDevice, uint32_t revision, size_t structSize) {
+    (void)physicalDevice;
+    g_tirQueryCalls++;
+    if (revision == 1u && structSize == sizeof(TestBc250TirPipelineInfo))
+      return VK_SUCCESS;
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+
   PFN_vkVoidFunction VKAPI_CALL HookedGetInstanceProcAddr(VkInstance instance, const char* name) {
+    if (g_advertiseTirContract && instance == VK_NULL_HANDLE && name
+     && !std::strcmp(name, "bc250GetTargetIndependentRasterizationContract"))
+      return reinterpret_cast<PFN_vkVoidFunction>(&FakeBc250TirQuery);
+
     PFN_vkVoidFunction fn = g_realGetInstanceProcAddr(instance, name);
 
     if (!fn || !name)
@@ -561,15 +606,69 @@ namespace {
     PipelineKinds& kinds = worker ? workerKinds : *t_pipelineKinds;
     double* time = nullptr;
 
+    std::vector<VkGraphicsPipelineCreateInfo> strippedInfos;
+    std::vector<VkPipelineCreateFlags2CreateInfo> strippedFlags;
+    bool strippedAny = false;
+
     for (uint32_t i = 0u; i < count; i++) {
       VkPipelineCreateFlags2 flags = infos[i].flags;
       bool linked = false;
+      const TestBc250TirPipelineInfo* tir = nullptr;
+      const VkPipelineRenderingCreateInfo* rtInfo = nullptr;
 
       for (auto s = static_cast<const VkBaseInStructure*>(infos[i].pNext); s; s = s->pNext) {
         if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO)
           flags = reinterpret_cast<const VkPipelineCreateFlags2CreateInfo*>(s)->flags;
         else if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR)
           linked = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(s)->libraryCount != 0u;
+        else if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO)
+          rtInfo = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(s);
+        else if (s->sType == kBc250TirStructureType)
+          tir = reinterpret_cast<const TestBc250TirPipelineInfo*>(s);
+      }
+
+      if (tir) {
+        g_tirStructsSeen++;
+        TirCapture cap;
+        cap.revision      = tir->revision;
+        cap.forcedSamples = tir->forcedSamples;
+        cap.outputSamples = tir->outputSamples;
+        cap.outputMask    = tir->outputMask;
+        cap.isLibrary     = (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0u;
+        cap.isLinked      = linked;
+        if (infos[i].pMultisampleState)
+          cap.rasterizationSamples = infos[i].pMultisampleState->rasterizationSamples;
+        if (infos[i].pRasterizationState) {
+          for (auto rs = static_cast<const VkBaseInStructure*>(infos[i].pRasterizationState->pNext); rs; rs = rs->pNext) {
+            if (rs->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT)
+              cap.conservativeMode = reinterpret_cast<const VkPipelineRasterizationConservativeStateCreateInfoEXT*>(rs)->conservativeRasterizationMode;
+          }
+        }
+        if (rtInfo) {
+          cap.colorAttachmentCount = rtInfo->colorAttachmentCount;
+          cap.hasDepthOrStencil = rtInfo->depthAttachmentFormat != VK_FORMAT_UNDEFINED
+                               || rtInfo->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
+        }
+        {
+          std::lock_guard lock(g_tirMutex);
+          g_tirCaptures.push_back(cap);
+        }
+
+        if (!strippedAny) {
+          strippedInfos.assign(infos, infos + count);
+          strippedFlags.resize(count);
+          strippedAny = true;
+        }
+
+        auto head = static_cast<const VkBaseInStructure*>(strippedInfos[i].pNext);
+        if (head && head->sType == kBc250TirStructureType) {
+          strippedInfos[i].pNext = tir->pNext;
+        } else if (head && head->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
+          strippedFlags[i] = *reinterpret_cast<const VkPipelineCreateFlags2CreateInfo*>(head);
+          if (strippedFlags[i].pNext == tir)
+            strippedFlags[i].pNext = tir->pNext;
+          strippedInfos[i].pNext = &strippedFlags[i];
+        }
       }
 
       if (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) {
@@ -587,7 +686,8 @@ namespace {
     // The engine makes these calls on a test thread inside an engine call (E2), each with its own sums, or on a
     // pipeline worker (BD-216), whose sums go to g_workerKinds
     double t0 = QpcMs();
-    VkResult vr = g_hookedCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+    VkResult vr = g_hookedCreateGraphicsPipelines(device, cache, count,
+      strippedAny ? strippedInfos.data() : infos, allocator, pipelines);
 
     if (time)
       *time += QpcMs() - t0;
@@ -5929,6 +6029,226 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- BD-451: PS-Specified Stencil Reference validation (+ GPU draw when supported) ----
+  {
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 opt2 = { };
+    bool gotOpt2 = CheckHr(d3d->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &opt2, sizeof(opt2)),
+      "BD-451: CheckFeatureSupport(D3D11_OPTIONS2)");
+
+    static const char* const kStencilRefHlsl = R"(
+      uint ps_stencil_ref() : SV_StencilRef {
+        return 1u;
+      }
+    )";
+
+    Microsoft::WRL::ComPtr<ID3DBlob> srBlob, srErr;
+    HRESULT cHr = D3DCompile(kStencilRefHlsl, std::strlen(kStencilRefHlsl), "ps_stencil_ref",
+      nullptr, nullptr, "ps_stencil_ref", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &srBlob, &srErr);
+
+    if (CheckHr(cHr, "BD-451: D3DCompile ps_5_0 SV_StencilRef") && gotOpt2) {
+      Microsoft::WRL::ComPtr<ID3D11PixelShader> srPs;
+      HRESULT psHr = d3d->CreatePixelShader(srBlob->GetBufferPointer(), srBlob->GetBufferSize(), nullptr, &srPs);
+      std::printf("      BD-451: PSSpecifiedStencilRefSupported=%d ConservativeRasterTier=%u CreatePixelShader hr=0x%08lX\n",
+        int(opt2.PSSpecifiedStencilRefSupported), unsigned(opt2.ConservativeRasterizationTier),
+        static_cast<unsigned long>(psHr));
+
+      if (opt2.PSSpecifiedStencilRefSupported) {
+        Check(SUCCEEDED(psHr) && srPs != nullptr,
+          "BD-451: CreatePixelShader accepts SV_StencilRef when PSSpecifiedStencilRefSupported is TRUE");
+      } else {
+        Check(psHr == E_INVALIDARG && srPs == nullptr,
+          "BD-451: CreatePixelShader rejects SV_StencilRef with E_INVALIDARG when PSSpecifiedStencilRefSupported is FALSE");
+      }
+    }
+  }
+
+  // ---- BD-452: ForcedSampleCount (RS1 PromoteDesc) + UAV-only & 1x-RTV TIR sample count ----
+  {
+    Microsoft::WRL::ComPtr<ID3D11Device1> d3d1;
+    Microsoft::WRL::ComPtr<ID3D11Device3> d3d3;
+
+    if (CheckHr(d3d->QueryInterface(IID_PPV_ARGS(&d3d1)), "BD-452: QueryInterface ID3D11Device1")
+     && CheckHr(d3d->QueryInterface(IID_PPV_ARGS(&d3d3)), "BD-452: QueryInterface ID3D11Device3")) {
+      const UINT testCounts[] = { 1u, 4u, 8u, 16u };
+      bool allPreserved = true;
+
+      for (UINT fc : testCounts) {
+        D3D11_RASTERIZER_DESC1 rd1 = { };
+        rd1.FillMode          = D3D11_FILL_SOLID;
+        rd1.CullMode          = D3D11_CULL_NONE;
+        rd1.DepthClipEnable   = TRUE;
+        rd1.ForcedSampleCount = fc;
+
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState1> rs1;
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState2> rs2;
+        if (FAILED(d3d1->CreateRasterizerState1(&rd1, &rs1)) || FAILED(rs1.As(&rs2))) {
+          allPreserved = false;
+          continue;
+        }
+
+        D3D11_RASTERIZER_DESC1 got1 = { };
+        D3D11_RASTERIZER_DESC2 got2 = { };
+        rs1->GetDesc1(&got1);
+        rs2->GetDesc2(&got2);
+
+        if (got1.ForcedSampleCount != fc || got2.ForcedSampleCount != fc) {
+          std::printf("      BD-452: RS1 ForcedSampleCount=%u -> GetDesc1=%u GetDesc2=%u\n",
+            fc, got1.ForcedSampleCount, got2.ForcedSampleCount);
+          allPreserved = false;
+        }
+      }
+
+      Check(allPreserved, "BD-452: CreateRasterizerState1 preserves ForcedSampleCount in GetDesc1 and GetDesc2");
+
+      static const char* const kCovHlsl = R"(
+        float4 vs_full(uint id : SV_VertexID) : SV_Position {
+          float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+          return float4(p, 0.0, 1.0);
+        }
+        RWStructuredBuffer<uint> outBuf : register(u0);
+        void ps_uav(uint cov : SV_Coverage) {
+          InterlockedMax(outBuf[0], cov);
+          outBuf[1] = GetRenderTargetSampleCount();
+        }
+        RWStructuredBuffer<uint> outBuf1 : register(u1);
+        float4 ps_rtv(uint cov : SV_Coverage) : SV_Target0 {
+          InterlockedMax(outBuf1[0], cov);
+          outBuf1[1] = GetRenderTargetSampleCount();
+          return float4(1.0, 0.0, 0.0, 1.0);
+        }
+      )";
+
+      Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psUavBlob, psRtvBlob, errBlob;
+      bool compiled = SUCCEEDED(D3DCompile(kCovHlsl, std::strlen(kCovHlsl), "vs_full", nullptr, nullptr, "vs_full", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &errBlob))
+                   && SUCCEEDED(D3DCompile(kCovHlsl, std::strlen(kCovHlsl), "ps_uav", nullptr, nullptr, "ps_uav", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psUavBlob, &errBlob))
+                   && SUCCEEDED(D3DCompile(kCovHlsl, std::strlen(kCovHlsl), "ps_rtv", nullptr, nullptr, "ps_rtv", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psRtvBlob, &errBlob));
+
+      Microsoft::WRL::ComPtr<ID3D11VertexShader> covVs;
+      Microsoft::WRL::ComPtr<ID3D11PixelShader> covPsUav, covPsRtv;
+      Microsoft::WRL::ComPtr<ID3D11Buffer> uavBuf, readBuf;
+      Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> rtvTex;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv1x;
+
+      D3D11_BUFFER_DESC uavBufDesc = { };
+      uavBufDesc.ByteWidth           = 16u;
+      uavBufDesc.Usage               = D3D11_USAGE_DEFAULT;
+      uavBufDesc.BindFlags           = D3D11_BIND_UNORDERED_ACCESS;
+      uavBufDesc.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+      uavBufDesc.StructureByteStride = sizeof(uint32_t);
+
+      D3D11_BUFFER_DESC readBufDesc = { };
+      readBufDesc.ByteWidth      = 16u;
+      readBufDesc.Usage          = D3D11_USAGE_STAGING;
+      readBufDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+      D3D11_TEXTURE2D_DESC rtv1xDesc = { };
+      rtv1xDesc.Width            = 16u;
+      rtv1xDesc.Height           = 16u;
+      rtv1xDesc.MipLevels        = 1u;
+      rtv1xDesc.ArraySize        = 1u;
+      rtv1xDesc.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
+      rtv1xDesc.SampleDesc.Count = 1u;
+      rtv1xDesc.Usage            = D3D11_USAGE_DEFAULT;
+      rtv1xDesc.BindFlags        = D3D11_BIND_RENDER_TARGET;
+
+      bool ready = compiled
+                && SUCCEEDED(d3d->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &covVs))
+                && SUCCEEDED(d3d->CreatePixelShader(psUavBlob->GetBufferPointer(), psUavBlob->GetBufferSize(), nullptr, &covPsUav))
+                && SUCCEEDED(d3d->CreatePixelShader(psRtvBlob->GetBufferPointer(), psRtvBlob->GetBufferSize(), nullptr, &covPsRtv))
+                && SUCCEEDED(d3d->CreateBuffer(&uavBufDesc, nullptr, &uavBuf))
+                && SUCCEEDED(d3d->CreateBuffer(&readBufDesc, nullptr, &readBuf))
+                && SUCCEEDED(d3d->CreateUnorderedAccessView(uavBuf.Get(), nullptr, &uav))
+                && SUCCEEDED(d3d->CreateTexture2D(&rtv1xDesc, nullptr, &rtvTex))
+                && SUCCEEDED(d3d->CreateRenderTargetView(rtvTex.Get(), nullptr, &rtv1x));
+
+      Check(ready, "BD-452: create SV_Coverage / ForcedSampleCount GPU test resources");
+
+      if (ready) {
+        auto readTwoUints = [&] (uint32_t& a, uint32_t& b) -> bool {
+          ctx->CopyResource(readBuf.Get(), uavBuf.Get());
+          D3D11_MAPPED_SUBRESOURCE m = { };
+          if (FAILED(ctx->Map(readBuf.Get(), 0u, D3D11_MAP_READ, 0u, &m)))
+            return false;
+          const uint32_t* p = static_cast<const uint32_t*>(m.pData);
+          a = p[0];
+          b = p[1];
+          ctx->Unmap(readBuf.Get(), 0u);
+          return true;
+        };
+
+        const UINT zeroClear[4] = { 0u, 0u, 0u, 0u };
+        const D3D11_VIEWPORT vp16 = { 0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f };
+
+        // Case 1: RS2 UAV-only ForcedSampleCount=8 + ConservativeRaster=ON
+        D3D11_RASTERIZER_DESC2 rd2 = { };
+        rd2.FillMode           = D3D11_FILL_SOLID;
+        rd2.CullMode           = D3D11_CULL_NONE;
+        rd2.DepthClipEnable    = TRUE;
+        rd2.ForcedSampleCount  = 8u;
+        rd2.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState2> rs2Cr8;
+
+        D3D11_RASTERIZER_DESC1 rd1 = { };
+        rd1.FillMode          = D3D11_FILL_SOLID;
+        rd1.CullMode          = D3D11_CULL_NONE;
+        rd1.DepthClipEnable   = TRUE;
+        rd1.ForcedSampleCount = 8u;
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState1> rs1F8;
+
+        if (CheckHr(d3d3->CreateRasterizerState2(&rd2, &rs2Cr8), "BD-452: CreateRasterizerState2(Forced=8, CR=ON)")
+         && CheckHr(d3d1->CreateRasterizerState1(&rd1, &rs1F8), "BD-452: CreateRasterizerState1(Forced=8)")) {
+          ID3D11UnorderedAccessView* uavs[] = { uav.Get() };
+          ctx->IASetInputLayout(nullptr);
+          ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+          ctx->VSSetShader(covVs.Get(), nullptr, 0u);
+          ctx->PSSetShader(covPsUav.Get(), nullptr, 0u);
+          ctx->RSSetViewports(1u, &vp16);
+
+          ctx->ClearUnorderedAccessViewUint(uav.Get(), zeroClear);
+          ctx->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, nullptr, 0u, 1u, uavs, nullptr);
+          ctx->RSSetState(rs2Cr8.Get());
+          ctx->Draw(3u, 0u);
+
+          uint32_t cov = 0u, sc = 0u;
+          Check(readTwoUints(cov, sc) && cov == 0xFFu && sc == 8u,
+            "BD-452: UAV-only RS2(Forced=8, CR=ON) produces SV_Coverage=255 and GetRenderTargetSampleCount()=8");
+          std::printf("      BD-452: UAV-only RS2(Forced=8, CR=ON) -> SV_Coverage=0x%X (%u) sampleCount=%u\n", cov, cov, sc);
+
+          // Case 2: RS1 UAV-only ForcedSampleCount=8 (tests PromoteDesc fix on real GPU!)
+          ctx->ClearUnorderedAccessViewUint(uav.Get(), zeroClear);
+          ctx->RSSetState(rs1F8.Get());
+          ctx->Draw(3u, 0u);
+
+          cov = 0u; sc = 0u;
+          Check(readTwoUints(cov, sc) && cov == 0xFFu && sc == 8u,
+            "BD-452: UAV-only RS1(Forced=8) produces SV_Coverage=255 and GetRenderTargetSampleCount()=8");
+          std::printf("      BD-452: UAV-only RS1(Forced=8) -> SV_Coverage=0x%X (%u) sampleCount=%u\n", cov, cov, sc);
+
+          // Case 3: 1x RTV + ForcedSampleCount=8 + CR=ON on standard driver (no TIR contract advertised)
+          ID3D11RenderTargetView* rtvs[] = { rtv1x.Get() };
+          ctx->ClearUnorderedAccessViewUint(uav.Get(), zeroClear);
+          ctx->PSSetShader(covPsRtv.Get(), nullptr, 0u);
+          ctx->OMSetRenderTargetsAndUnorderedAccessViews(1u, rtvs, nullptr, 1u, 1u, uavs, nullptr);
+          ctx->RSSetState(rs2Cr8.Get());
+          ctx->Draw(3u, 0u);
+
+          cov = 0u; sc = 0u;
+          Check(readTwoUints(cov, sc) && sc == 8u,
+            "BD-452: 1x RTV + ForcedSampleCount=8 reports GetRenderTargetSampleCount()=8");
+          std::printf("      BD-452: 1x RTV + Forced=8 (default device) -> SV_Coverage=0x%X sampleCount=%u tirStructs=%u\n",
+            cov, sc, g_tirStructsSeen.load());
+          Check(g_tirStructsSeen.load() == 0u,
+            "BD-452: default device without BC-250 TIR contract never chains 0x7fbc2503 (VVL / portable)");
+
+          // Restore clean OM/RS state before subsequent checks
+          ctx->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, nullptr, 0u, 0u, nullptr, nullptr);
+          ctx->RSSetState(nullptr);
+        }
+      }
+    }
+  }
+
   if (bench)
     RunBench(engine, d3d.Get(), ctx.Get(), rt.Get(), rtv.Get(), layout.Get(), vb.Get(), stride, W);
 
@@ -6282,6 +6602,224 @@ int main(int argc, char** argv) {
     }
     Check(EngineThreadsSince(threadsBefore).empty(), "no thread of amdgpu_wddm_dxvk.dll outlives the second device");
     DeleteCriticalSection(&warm.queueLock);
+  }
+
+  // ---- BD-452: BC-250 TIR contract device (verifies 0x7fbc2503 chaining & guards, stripped before NVIDIA/VVL) ----
+  {
+    g_tirQueryCalls = 0u;
+    g_tirStructsSeen = 0u;
+    {
+      std::lock_guard lock(g_tirMutex);
+      g_tirCaptures.clear();
+    }
+    g_advertiseTirContract = true;
+
+    Shell tirShell;
+    InitializeCriticalSection(&tirShell.queueLock);
+    tirShell.mainThread = GetCurrentThreadId();
+
+    BC250_DXVK_SHELL_SERVICES tirServices = services;
+    tirServices.Shell = &tirShell;
+
+    BC250_DXVK_DEVICE_CREATE_INFO tirInfo = createInfo;
+    tirInfo.Services = &tirServices;
+
+    IBc250DxvkDevice* engineTir = nullptr;
+    if (CheckHr(funcs.CreateDevice(&tirInfo, &engineTir), "BD-452 TIR device: CreateDevice")) {
+      Check(g_tirQueryCalls.load() > 0u,
+        "BD-452 TIR device: adapter queried bc250GetTargetIndependentRasterizationContract(VK_NULL_HANDLE)");
+
+      Microsoft::WRL::ComPtr<ID3D11Device> d3dTir;
+      Microsoft::WRL::ComPtr<ID3D11Device1> d3dTir1;
+      Microsoft::WRL::ComPtr<ID3D11Device3> d3dTir3;
+      Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctxTir;
+
+      static const char* const kTirHlsl = R"(
+        float4 vs_tir(uint id : SV_VertexID) : SV_Position {
+          float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+          return float4(p, 0.0, 1.0);
+        }
+        float4 ps_color(uint cov : SV_Coverage) : SV_Target0 {
+          return float4(float(cov) / 255.0, 0.0, 0.0, 1.0);
+        }
+        struct PsDepthOut {
+          float4 color : SV_Target0;
+          float  depth : SV_Depth;
+        };
+        PsDepthOut ps_depth(uint cov : SV_Coverage) {
+          PsDepthOut o;
+          o.color = float4(float(cov) / 255.0, 0.0, 0.0, 1.0);
+          o.depth = 0.5;
+          return o;
+        }
+        RWStructuredBuffer<uint> outUav : register(u0);
+        void ps_uav_only(uint cov : SV_Coverage) {
+          outUav[0] = cov;
+        }
+      )";
+
+      Microsoft::WRL::ComPtr<ID3DBlob> vsB, psColB, psDepB, psUavB, errB;
+      bool ready = SUCCEEDED(engineTir->GetD3D11Device(IID_PPV_ARGS(&d3dTir)))
+                && SUCCEEDED(d3dTir.As(&d3dTir1))
+                && SUCCEEDED(d3dTir.As(&d3dTir3))
+                && SUCCEEDED(engineTir->GetImmediateContext(IID_PPV_ARGS(&ctxTir)))
+                && SUCCEEDED(D3DCompile(kTirHlsl, std::strlen(kTirHlsl), "vs_tir", nullptr, nullptr, "vs_tir", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsB, &errB))
+                && SUCCEEDED(D3DCompile(kTirHlsl, std::strlen(kTirHlsl), "ps_color", nullptr, nullptr, "ps_color", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psColB, &errB))
+                && SUCCEEDED(D3DCompile(kTirHlsl, std::strlen(kTirHlsl), "ps_depth", nullptr, nullptr, "ps_depth", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psDepB, &errB))
+                && SUCCEEDED(D3DCompile(kTirHlsl, std::strlen(kTirHlsl), "ps_uav_only", nullptr, nullptr, "ps_uav_only", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psUavB, &errB));
+
+      Microsoft::WRL::ComPtr<ID3D11VertexShader> tirVs;
+      Microsoft::WRL::ComPtr<ID3D11PixelShader> tirPsCol, tirPsDep, tirPsUav;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> rtv1Tex, dsv1Tex;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv1View;
+      Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv1View;
+      Microsoft::WRL::ComPtr<ID3D11Buffer> uavTirBuf;
+      Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uavTirView;
+      Microsoft::WRL::ComPtr<ID3D11RasterizerState2> rsCr8;
+      Microsoft::WRL::ComPtr<ID3D11RasterizerState1> rsF4;
+
+      D3D11_TEXTURE2D_DESC t1Desc = { };
+      t1Desc.Width = 16u; t1Desc.Height = 16u; t1Desc.MipLevels = 1u; t1Desc.ArraySize = 1u;
+      t1Desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; t1Desc.SampleDesc.Count = 1u;
+      t1Desc.Usage = D3D11_USAGE_DEFAULT; t1Desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+      D3D11_TEXTURE2D_DESC d1Desc = t1Desc;
+      d1Desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+      d1Desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+      D3D11_BUFFER_DESC uavBDesc = { };
+      uavBDesc.ByteWidth = 16u; uavBDesc.Usage = D3D11_USAGE_DEFAULT;
+      uavBDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+      uavBDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+      uavBDesc.StructureByteStride = sizeof(uint32_t);
+
+      D3D11_RASTERIZER_DESC2 cr8Desc = { };
+      cr8Desc.FillMode = D3D11_FILL_SOLID; cr8Desc.CullMode = D3D11_CULL_NONE;
+      cr8Desc.DepthClipEnable = TRUE; cr8Desc.ForcedSampleCount = 8u;
+      cr8Desc.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON;
+
+      D3D11_RASTERIZER_DESC1 f4Desc = { };
+      f4Desc.FillMode = D3D11_FILL_SOLID; f4Desc.CullMode = D3D11_CULL_NONE;
+      f4Desc.DepthClipEnable = TRUE; f4Desc.ForcedSampleCount = 4u;
+
+      ready = ready
+           && SUCCEEDED(d3dTir->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &tirVs))
+           && SUCCEEDED(d3dTir->CreatePixelShader(psColB->GetBufferPointer(), psColB->GetBufferSize(), nullptr, &tirPsCol))
+           && SUCCEEDED(d3dTir->CreatePixelShader(psDepB->GetBufferPointer(), psDepB->GetBufferSize(), nullptr, &tirPsDep))
+           && SUCCEEDED(d3dTir->CreatePixelShader(psUavB->GetBufferPointer(), psUavB->GetBufferSize(), nullptr, &tirPsUav))
+           && SUCCEEDED(d3dTir->CreateTexture2D(&t1Desc, nullptr, &rtv1Tex))
+           && SUCCEEDED(d3dTir->CreateRenderTargetView(rtv1Tex.Get(), nullptr, &rtv1View))
+           && SUCCEEDED(d3dTir->CreateTexture2D(&d1Desc, nullptr, &dsv1Tex))
+           && SUCCEEDED(d3dTir->CreateDepthStencilView(dsv1Tex.Get(), nullptr, &dsv1View))
+           && SUCCEEDED(d3dTir->CreateBuffer(&uavBDesc, nullptr, &uavTirBuf))
+           && SUCCEEDED(d3dTir->CreateUnorderedAccessView(uavTirBuf.Get(), nullptr, &uavTirView))
+           && SUCCEEDED(d3dTir3->CreateRasterizerState2(&cr8Desc, &rsCr8))
+           && SUCCEEDED(d3dTir1->CreateRasterizerState1(&f4Desc, &rsF4));
+
+      Check(ready, "BD-452 TIR device: create TIR test shaders and states");
+
+      if (ready) {
+        auto takeCaptures = [&] () {
+          std::lock_guard lock(g_tirMutex);
+          std::vector<TirCapture> out;
+          out.swap(g_tirCaptures);
+          return out;
+        };
+
+        const D3D11_VIEWPORT vp16 = { 0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f };
+        ctxTir->IASetInputLayout(nullptr);
+        ctxTir->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctxTir->VSSetShader(tirVs.Get(), nullptr, 0u);
+        ctxTir->RSSetViewports(1u, &vp16);
+
+        // 1) 1x RTV + Forced=8 + ConservativeRaster=ON -> MUST chain TIR rev 1 monolithic pipeline
+        takeCaptures();
+        ctxTir->PSSetShader(tirPsCol.Get(), nullptr, 0u);
+        ctxTir->OMSetRenderTargets(1u, rtv1View.GetAddressOf(), nullptr);
+        ctxTir->RSSetState(rsCr8.Get());
+        ctxTir->Draw(3u, 0u);
+        ctxTir->Flush();
+        auto c1 = takeCaptures();
+        bool ok1 = !c1.empty()
+                && c1[0].revision == 1u
+                && c1[0].forcedSamples == 8u
+                && c1[0].outputSamples == 1u
+                && c1[0].outputMask == 1u
+                && !c1[0].isLibrary && !c1[0].isLinked
+                && c1[0].rasterizationSamples == VK_SAMPLE_COUNT_1_BIT
+                && c1[0].conservativeMode == VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT
+                && c1[0].colorAttachmentCount == 1u
+                && !c1[0].hasDepthOrStencil;
+        Check(ok1, "BD-452 TIR device: 1x RTV + Forced=8 + CR=ON chains monolithic Bc250TirPipelineInfo(rev=1, forced=8, out=1, mask=1)");
+
+        // 2) 1x RTV + Forced=4 (via RS1) + CR=OFF -> MUST chain TIR rev 1 monolithic pipeline
+        takeCaptures();
+        ctxTir->RSSetState(rsF4.Get());
+        ctxTir->Draw(3u, 0u);
+        ctxTir->Flush();
+        auto c2 = takeCaptures();
+        bool ok2 = !c2.empty()
+                && c2[0].revision == 1u
+                && c2[0].forcedSamples == 4u
+                && c2[0].outputSamples == 1u
+                && c2[0].outputMask == 1u
+                && !c2[0].isLibrary && !c2[0].isLinked
+                && c2[0].conservativeMode == VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+        Check(ok2, "BD-452 TIR device: 1x RTV + RS1 Forced=4 chains monolithic Bc250TirPipelineInfo(rev=1, forced=4, out=1, mask=1)");
+
+        // 3) Negative control: 1x RTV + Forced=8 + DSV bound -> MUST NOT chain TIR rev 1
+        takeCaptures();
+        ctxTir->OMSetRenderTargets(1u, rtv1View.GetAddressOf(), dsv1View.Get());
+        ctxTir->RSSetState(rsCr8.Get());
+        ctxTir->Draw(3u, 0u);
+        ctxTir->Flush();
+        Check(takeCaptures().empty(), "BD-452 TIR device: DSV bound suppresses TIR chaining (RADV rev 1 guard)");
+
+        // 4) Negative control: 1x RTV + Forced=8 + PS exporting SV_Depth -> MUST NOT chain TIR rev 1
+        takeCaptures();
+        ctxTir->OMSetRenderTargets(1u, rtv1View.GetAddressOf(), nullptr);
+        ctxTir->PSSetShader(tirPsDep.Get(), nullptr, 0u);
+        ctxTir->RSSetState(rsCr8.Get());
+        ctxTir->Draw(3u, 0u);
+        ctxTir->Flush();
+        Check(takeCaptures().empty(), "BD-452 TIR device: PS SV_Depth export suppresses TIR chaining (RADV rev 1 guard)");
+
+        // 5) Negative control: UAV-only (no RTV) + Forced=8 -> MUST NOT chain TIR (uses native Vulkan MSAA)
+        takeCaptures();
+        ID3D11UnorderedAccessView* uavs[] = { uavTirView.Get() };
+        ctxTir->PSSetShader(tirPsUav.Get(), nullptr, 0u);
+        ctxTir->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, nullptr, 0u, 1u, uavs, nullptr);
+        ctxTir->RSSetState(rsCr8.Get());
+        ctxTir->Draw(3u, 0u);
+        ctxTir->Flush();
+        Check(takeCaptures().empty(), "BD-452 TIR device: UAV-only Forced=8 uses native MSAA without TIR chaining");
+
+        ctxTir->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, nullptr, 0u, 0u, nullptr, nullptr);
+        ctxTir->RSSetState(nullptr);
+      }
+
+      rsCr8.Reset();
+      rsF4.Reset();
+      uavTirView.Reset();
+      uavTirBuf.Reset();
+      dsv1View.Reset();
+      dsv1Tex.Reset();
+      rtv1View.Reset();
+      rtv1Tex.Reset();
+      tirPsUav.Reset();
+      tirPsDep.Reset();
+      tirPsCol.Reset();
+      tirVs.Reset();
+      ctxTir.Reset();
+      d3dTir3.Reset();
+      d3dTir1.Reset();
+      d3dTir.Reset();
+      Check(engineTir->Release() == 0u, "BD-452 TIR device: final Release reports no leaked references");
+    }
+
+    g_advertiseTirContract = false;
+    Check(EngineThreadsSince(threadsBefore).empty(), "no thread of amdgpu_wddm_dxvk.dll outlives the BD-452 TIR device");
+    DeleteCriticalSection(&tirShell.queueLock);
   }
 
   // ---- Vulkan call census, including teardown (E2) ----

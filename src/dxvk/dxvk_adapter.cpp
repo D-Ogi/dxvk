@@ -4,6 +4,7 @@
 #include "dxvk_adapter.h"
 #include "dxvk_device.h"
 #include "dxvk_instance.h"
+#include "dxvk_tir.h"
 
 namespace dxvk {
 
@@ -37,6 +38,14 @@ namespace dxvk {
         Logger::warn("Failed to open D3DKMT adapter");
       else
         m_kmtLocal = open.hAdapter;
+    }
+
+    if (auto getInstanceProcAddr = m_instance->vki()->getLoaderProc()) {
+      auto queryTir = reinterpret_cast<PfnBc250TirQuery>(
+        getInstanceProcAddr(VK_NULL_HANDLE, Bc250TirQueryName));
+
+      if (queryTir && queryTir(m_handle, Bc250TirRevision, sizeof(Bc250TirPipelineInfo)) == VK_SUCCESS)
+        m_supportsTir = true;
     }
   }
   

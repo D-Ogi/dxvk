@@ -341,6 +341,14 @@ namespace dxvk {
         return m_linkedToDGPU;
     }
 
+    /**
+     * \brief Checks whether the driver advertises the BC-250 TIR contract
+     * \returns \c true if target-independent rasterization rev 1 is supported
+     */
+    bool supportsTargetIndependentRasterization() const {
+      return m_supportsTir;
+    }
+
   private:
     
     DxvkInstance*           m_instance  = nullptr;
@@ -353,6 +361,7 @@ namespace dxvk {
 
     Rc<DxvkAdapter>     m_linkedIGPUAdapter;
     bool                m_linkedToDGPU = false;
+    bool                m_supportsTir  = false;
 
     std::array<DxvkAdapterMemoryStats, VK_MAX_MEMORY_HEAPS> m_memoryStats = { };
 

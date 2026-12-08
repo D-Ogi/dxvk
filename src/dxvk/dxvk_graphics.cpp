@@ -11,6 +11,45 @@ namespace dxvk {
   // Status of an optimized pipeline whose compile failed on a pipeline worker, see getOptimizedPipeline
   constexpr VkResult RepeatOnCallingThread = VK_RESULT_MAX_ENUM;
 
+  static bool canUseBc250Tir(
+    const DxvkDevice*                     device,
+    const DxvkGraphicsPipelineStateInfo&  state,
+    const DxvkGraphicsPipelineShaders&    shaders) {
+    if (!device->supportsTargetIndependentRasterization())
+      return false;
+
+    if (state.rt.getDepthStencilFormat() != VK_FORMAT_UNDEFINED)
+      return false;
+
+    bool hasColorAttachment = false;
+
+    for (uint32_t i = 0u; i < MaxNumRenderTargets; i++) {
+      if (state.rt.getColorFormat(i) != VK_FORMAT_UNDEFINED) {
+        hasColorAttachment = true;
+        break;
+      }
+    }
+
+    if (!hasColorAttachment)
+      return false;
+
+    if (shaders.fs) {
+      const auto flags = shaders.fs->metadata().flags;
+
+      if (flags.test(DxvkShaderFlag::HasSampleRateShading)
+       || flags.test(DxvkShaderFlag::ExportsDepth)
+       || flags.test(DxvkShaderFlag::ExportsStencilRef))
+        return false;
+    }
+
+    uint32_t outputSamples = state.ms.sampleCount()
+      ? uint32_t(state.ms.sampleCount())
+      : uint32_t(VK_SAMPLE_COUNT_1_BIT);
+    uint32_t forcedSamples = uint32_t(state.rs.sampleCount());
+
+    return isValidBc250TirSamplePair(forcedSamples, outputSamples);
+  }
+
   VkPrimitiveTopology determineGsInputTopology(
           VkPrimitiveTopology            shader,
           VkPrimitiveTopology            state) {
@@ -392,6 +431,13 @@ namespace dxvk {
     // We need to be fully consistent with the pipeline state here, and
     // while we could consistently infer it, just don't take any chances
     cbUseDynamicBlendConstants = state.useDynamicBlendConstants();
+
+    if (canUseBc250Tir(device, state, shaders)) {
+      tirInfo.revision      = Bc250TirRevision;
+      tirInfo.forcedSamples = uint32_t(state.rs.sampleCount());
+      tirInfo.outputSamples = uint32_t(msInfo.rasterizationSamples);
+      tirInfo.outputMask    = msSampleMask;
+    }
   }
 
 
@@ -410,7 +456,11 @@ namespace dxvk {
            && msSampleMask                    == other.msSampleMask
            && cbUseDynamicBlendConstants      == other.cbUseDynamicBlendConstants
            && cbUseDynamicAlphaToCoverage     == other.cbUseDynamicAlphaToCoverage
-           && feedbackLoop                    == other.feedbackLoop;
+           && feedbackLoop                    == other.feedbackLoop
+           && tirInfo.revision                == other.tirInfo.revision
+           && tirInfo.forcedSamples           == other.tirInfo.forcedSamples
+           && tirInfo.outputSamples           == other.tirInfo.outputSamples
+           && tirInfo.outputMask              == other.tirInfo.outputMask;
 
     for (uint32_t i = 0; i < rtInfo.colorAttachmentCount && eq; i++)
       eq = rtColorFormats[i] == other.rtColorFormats[i];
@@ -451,6 +501,10 @@ namespace dxvk {
     hash.add(uint32_t(cbUseDynamicBlendConstants));
     hash.add(uint32_t(cbUseDynamicAlphaToCoverage));
     hash.add(uint32_t(feedbackLoop));
+    hash.add(tirInfo.revision);
+    hash.add(tirInfo.forcedSamples);
+    hash.add(tirInfo.outputSamples);
+    hash.add(tirInfo.outputMask);
 
     for (uint32_t i = 0; i < rtInfo.colorAttachmentCount; i++)
       hash.add(uint32_t(rtColorFormats[i]));
@@ -1265,6 +1319,10 @@ namespace dxvk {
      || (state.rs.lineMode() != VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT && isLineRendering))
       return false;
 
+    // BC-250 TIR rev 1 requires a complete monolithic pipeline
+    if (canUseBc250Tir(m_device, state, m_shaders))
+      return false;
+
     // Depth clip is assumed to be enabled. If the driver does not
     // support dynamic depth clip, we'd have to late-compile anyway
     // unless the pipeline is used multiple times.
@@ -1539,6 +1597,12 @@ namespace dxvk {
 
     if (flags.flags)
       flags.pNext = std::exchange(info.pNext, &flags);
+
+    Bc250TirPipelineInfo tirInfo = { };
+    if (!m_flags.test(DxvkGraphicsPipelineFlag::HasRasterizerDiscard) && key.foState.isTirActive()) {
+      tirInfo = key.foState.tirInfo;
+      tirInfo.pNext = std::exchange(info.pNext, &tirInfo);
+    }
 
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);

@@ -389,6 +389,14 @@ namespace dxvk {
     bool canUseSampleLocations(VkSampleCountFlags samples) const;
 
     /**
+     * \brief Checks whether target-independent rasterization is supported
+     * \returns \c true if the adapter advertises the BC-250 TIR rev 1 contract
+     */
+    bool supportsTargetIndependentRasterization() const {
+      return m_adapter->supportsTargetIndependentRasterization();
+    }
+
+    /**
      * \brief Checks whether pipelines should be tracked
      * \returns \c true if pipelines need to be tracked
      */
