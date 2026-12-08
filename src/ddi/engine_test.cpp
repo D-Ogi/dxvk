@@ -6029,7 +6029,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // ---- BD-451: PS-Specified Stencil Reference validation (+ GPU draw when supported) ----
+  // ---- BD-451: PS-Specified Stencil Reference & e0Component scalar built-in outputs ----
   {
     D3D11_FEATURE_DATA_D3D11_OPTIONS2 opt2 = { };
     bool gotOpt2 = CheckHr(d3d->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &opt2, sizeof(opt2)),
@@ -6059,6 +6059,186 @@ int main(int argc, char** argv) {
         Check(psHr == E_INVALIDARG && srPs == nullptr,
           "BD-451: CreatePixelShader rejects SV_StencilRef with E_INVALIDARG when PSSpecifiedStencilRefSupported is FALSE");
       }
+    }
+
+    // DDI-path regression test for HLK SM5 shaders that encode dedicated scalar built-in
+    // operands (oDepth = 0x0000c000, oStencilRef = 0x00029000) with ComponentCount::e0Component.
+    static const char* const kBd451VsHlsl = R"(
+      float4 vs_bd451(uint id : SV_VertexID) : SV_Position {
+        float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+        return float4(p, 0.1, 1.0);
+      }
+    )";
+
+    Microsoft::WRL::ComPtr<ID3DBlob> bd451VsBlob, bd451VsErr;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> bd451Vs;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> bd451Rs;
+
+    D3D11_RASTERIZER_DESC bd451RsDesc = { };
+    bd451RsDesc.FillMode        = D3D11_FILL_SOLID;
+    bd451RsDesc.CullMode        = D3D11_CULL_NONE;
+    bd451RsDesc.DepthClipEnable = FALSE;
+
+    if (CheckHr(D3DCompile(kBd451VsHlsl, std::strlen(kBd451VsHlsl), "vs_bd451",
+          nullptr, nullptr, "vs_bd451", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bd451VsBlob, &bd451VsErr),
+          "BD-451: D3DCompile fullscreen VS")
+     && CheckHr(d3d->CreateVertexShader(bd451VsBlob->GetBufferPointer(), bd451VsBlob->GetBufferSize(), nullptr, &bd451Vs),
+          "BD-451: CreateVertexShader")
+     && CheckHr(d3d->CreateRasterizerState(&bd451RsDesc, &bd451Rs),
+          "BD-451: CreateRasterizerState")) {
+      const D3D11_VIEWPORT vp1 = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+
+      // 1) oDepth with e0Component (0x0000c000) - runs end-to-end on every GPU:
+      //    ps_5_0: dcl_globalFlags refactoringAllowed; dcl_output oDepth; mov oDepth(0x0c000), l(0.5f); ret
+      const UINT psDepthZeroComp[] = {
+        0x00000050u, 10u,
+        0x0100086au,
+        0x02000065u, 0x0000c001u,
+        0x04000036u, 0x0000c000u, 0x00004001u, 0x3f000000u,
+        0x0100003eu,
+      };
+      const BC250_DXVK_SIGNATURE_ENTRY depthOutEntry = { 0u, ~0u, 0x1u, 0u, 3u, 0u };
+      BC250_DXVK_SHADER_DESC depthDesc = { sizeof(depthDesc) };
+      depthDesc.Code   = psDepthZeroComp;
+      depthDesc.Output = { &depthOutEntry, 1u };
+
+      Microsoft::WRL::ComPtr<ID3D11PixelShader> depthPs;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> d32Tex, d32Stage;
+      Microsoft::WRL::ComPtr<ID3D11DepthStencilView> d32Dsv;
+      Microsoft::WRL::ComPtr<ID3D11DepthStencilState> d32Dss;
+
+      D3D11_TEXTURE2D_DESC d32Desc = { };
+      d32Desc.Width            = 1u;
+      d32Desc.Height           = 1u;
+      d32Desc.MipLevels        = 1u;
+      d32Desc.ArraySize        = 1u;
+      d32Desc.Format           = DXGI_FORMAT_D32_FLOAT;
+      d32Desc.SampleDesc.Count = 1u;
+      d32Desc.Usage            = D3D11_USAGE_DEFAULT;
+      d32Desc.BindFlags        = D3D11_BIND_DEPTH_STENCIL;
+
+      D3D11_TEXTURE2D_DESC d32StageDesc = d32Desc;
+      d32StageDesc.Usage          = D3D11_USAGE_STAGING;
+      d32StageDesc.BindFlags      = 0u;
+      d32StageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+      D3D11_DEPTH_STENCIL_DESC d32DssDesc = { };
+      d32DssDesc.DepthEnable    = TRUE;
+      d32DssDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+      d32DssDesc.DepthFunc      = D3D11_COMPARISON_ALWAYS;
+
+      if (CheckHr(engine->CreateShader(&depthDesc, IID_PPV_ARGS(&depthPs)),
+            "BD-451: CreateShader (DDI ps_5_0 e0Component oDepth)")
+       && CheckHr(d3d->CreateTexture2D(&d32Desc, nullptr, &d32Tex), "BD-451: CreateTexture2D (D32_FLOAT)")
+       && CheckHr(d3d->CreateTexture2D(&d32StageDesc, nullptr, &d32Stage), "BD-451: CreateTexture2D (D32_FLOAT staging)")
+       && CheckHr(d3d->CreateDepthStencilView(d32Tex.Get(), nullptr, &d32Dsv), "BD-451: CreateDepthStencilView (D32_FLOAT)")
+       && CheckHr(d3d->CreateDepthStencilState(&d32DssDesc, &d32Dss), "BD-451: CreateDepthStencilState (D32_FLOAT)")) {
+        ctx->ClearDepthStencilView(d32Dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0u);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ctx->VSSetShader(bd451Vs.Get(), nullptr, 0u);
+        ctx->PSSetShader(depthPs.Get(), nullptr, 0u);
+        ctx->RSSetState(bd451Rs.Get());
+        ctx->RSSetViewports(1u, &vp1);
+        ctx->OMSetDepthStencilState(d32Dss.Get(), 0u);
+        ctx->OMSetRenderTargets(0u, nullptr, d32Dsv.Get());
+        ctx->Draw(3u, 0u);
+
+        ctx->CopyResource(d32Stage.Get(), d32Tex.Get());
+        D3D11_MAPPED_SUBRESOURCE dm = { };
+        if (CheckHr(ctx->Map(d32Stage.Get(), 0u, D3D11_MAP_READ, 0u, &dm), "BD-451: Map (D32_FLOAT staging)")) {
+          float depthVal = *static_cast<const float*>(dm.pData);
+          ctx->Unmap(d32Stage.Get(), 0u);
+          std::printf("      BD-451: DDI e0Component oDepth (0x0c000) -> depth=%.3f (expect 0.500)\n", depthVal);
+          Check(depthVal == 0.5f,
+            "BD-451: DDI ps_5_0 e0Component mov oDepth, l(0.5) writes 0.5 (not dropped to VS z=0.1)");
+        }
+      }
+
+      // 2) oStencilRef with e0Component (0x00029000) - exact HLK D3DConf_11_3_oStencilRef shader:
+      //    ps_5_0: dcl_globalFlags refactoringAllowed; dcl_output oStencilRef; mov oStencilRef(0x29000), l(0xff); ret
+      const UINT psStencilZeroComp[] = {
+        0x00000050u, 10u,
+        0x0100086au,
+        0x02000065u, 0x00029001u,
+        0x04000036u, 0x00029000u, 0x00004001u, 0x000000ffu,
+        0x0100003eu,
+      };
+      const BC250_DXVK_SIGNATURE_ENTRY stencilOutEntry = { 0u, ~0u, 0x1u, 0u, 1u, 0u };
+      BC250_DXVK_SHADER_DESC stencilDesc = { sizeof(stencilDesc) };
+      stencilDesc.Code   = psStencilZeroComp;
+      stencilDesc.Output = { &stencilOutEntry, 1u };
+
+      Microsoft::WRL::ComPtr<ID3D11PixelShader> stencilPs;
+      HRESULT srZeroHr = engine->CreateShader(&stencilDesc, IID_PPV_ARGS(&stencilPs));
+
+      if (gotOpt2 && opt2.PSSpecifiedStencilRefSupported) {
+        if (CheckHr(srZeroHr, "BD-451: CreateShader (DDI ps_5_0 e0Component oStencilRef)")) {
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> dsTex, dsStage;
+          Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsDsv;
+          Microsoft::WRL::ComPtr<ID3D11DepthStencilState> dsDss;
+
+          D3D11_TEXTURE2D_DESC dsDesc = { };
+          dsDesc.Width            = 1u;
+          dsDesc.Height           = 1u;
+          dsDesc.MipLevels        = 1u;
+          dsDesc.ArraySize        = 1u;
+          dsDesc.Format           = DXGI_FORMAT_D24_UNORM_S8_UINT;
+          dsDesc.SampleDesc.Count = 1u;
+          dsDesc.Usage            = D3D11_USAGE_DEFAULT;
+          dsDesc.BindFlags        = D3D11_BIND_DEPTH_STENCIL;
+
+          D3D11_TEXTURE2D_DESC dsStageDesc = dsDesc;
+          dsStageDesc.Usage          = D3D11_USAGE_STAGING;
+          dsStageDesc.BindFlags      = 0u;
+          dsStageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+
+          D3D11_DEPTH_STENCIL_DESC dsDssDesc = { };
+          dsDssDesc.DepthEnable                  = FALSE;
+          dsDssDesc.DepthWriteMask               = D3D11_DEPTH_WRITE_MASK_ALL;
+          dsDssDesc.DepthFunc                    = D3D11_COMPARISON_LESS;
+          dsDssDesc.StencilEnable                = TRUE;
+          dsDssDesc.StencilReadMask              = 0xFFu;
+          dsDssDesc.StencilWriteMask             = 0x01u;
+          dsDssDesc.FrontFace.StencilFailOp      = D3D11_STENCIL_OP_KEEP;
+          dsDssDesc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_REPLACE;
+          dsDssDesc.FrontFace.StencilPassOp      = D3D11_STENCIL_OP_REPLACE;
+          dsDssDesc.FrontFace.StencilFunc        = D3D11_COMPARISON_GREATER;
+          dsDssDesc.BackFace                     = dsDssDesc.FrontFace;
+
+          if (CheckHr(d3d->CreateTexture2D(&dsDesc, nullptr, &dsTex), "BD-451: CreateTexture2D (D24S8)")
+           && CheckHr(d3d->CreateTexture2D(&dsStageDesc, nullptr, &dsStage), "BD-451: CreateTexture2D (D24S8 staging)")
+           && CheckHr(d3d->CreateDepthStencilView(dsTex.Get(), nullptr, &dsDsv), "BD-451: CreateDepthStencilView (D24S8)")
+           && CheckHr(d3d->CreateDepthStencilState(&dsDssDesc, &dsDss), "BD-451: CreateDepthStencilState (D24S8)")) {
+            ctx->ClearDepthStencilView(dsDsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0u);
+            ctx->PSSetShader(stencilPs.Get(), nullptr, 0u);
+            ctx->OMSetDepthStencilState(dsDss.Get(), 0u);
+            ctx->OMSetRenderTargets(0u, nullptr, dsDsv.Get());
+            ctx->Draw(3u, 0u);
+
+            ctx->CopyResource(dsStage.Get(), dsTex.Get());
+            D3D11_MAPPED_SUBRESOURCE sm = { };
+            if (CheckHr(ctx->Map(dsStage.Get(), 0u, D3D11_MAP_READ, 0u, &sm), "BD-451: Map (D24S8 staging)")) {
+              uint8_t stencilVal = static_cast<const uint8_t*>(sm.pData)[3];
+              ctx->Unmap(dsStage.Get(), 0u);
+              std::printf("      BD-451: DDI e0Component oStencilRef (0x29000) -> stencil=%u (expect 1)\n", unsigned(stencilVal));
+              Check(stencilVal == 1u,
+                "BD-451: DDI ps_5_0 e0Component mov oStencilRef, l(0xff) with mask 0x01 writes stencil=1");
+            }
+          }
+        }
+      } else if (gotOpt2) {
+        Check(srZeroHr == E_INVALIDARG && stencilPs == nullptr,
+          "BD-451: DDI CreateShader rejects e0Component oStencilRef with E_INVALIDARG when unsupported");
+      }
+
+      // Restore clean pipeline state before subsequent checks
+      ctx->OMSetRenderTargets(0u, nullptr, nullptr);
+      ctx->OMSetDepthStencilState(nullptr, 0u);
+      ctx->RSSetState(nullptr);
+      ctx->VSSetShader(nullptr, nullptr, 0u);
+      ctx->PSSetShader(nullptr, nullptr, 0u);
+      ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
   }
 
