@@ -682,6 +682,20 @@ namespace dxvk {
   }
 
 
+  void DxvkImage::setRotatedStorageProperties(
+          VkImageTiling         tiling,
+          VkImageLayout         layout,
+          VkBool32              shared,
+          bool                  stableAddress,
+          bool                  unifiedLayout) {
+    m_info.tiling          = tiling;
+    m_info.shared          = shared;
+    m_stableAddress        = stableAddress;
+    m_unifiedLayoutEnabled = unifiedLayout;
+    m_info.layout          = m_unifiedLayoutEnabled ? VK_IMAGE_LAYOUT_GENERAL : layout;
+  }
+
+
 
 
 

@@ -4307,6 +4307,236 @@ int main(int argc, char** argv) {
     Check(engine->RotateResourceIdentities(twice, 2u) == E_INVALIDARG, "rotation rejects the same texture twice");
   }
 
+  // ---- BD-447: Heterogeneous RotateResourceIdentities (WDDM 2.4 eFSE) ----
+  {
+    const UINT hetW = rtDesc.Width;
+    const UINT hetH = rtDesc.Height;
+    Microsoft::WRL::ComPtr<IBc250DxvkDevice2> dev2;
+    engine->QueryInterface(__uuidof(IBc250DxvkDevice2), reinterpret_cast<void**>(dev2.GetAddressOf()));
+
+    auto makeTex2D = [&] (UINT w, UINT h, UINT mips, UINT arr, DXGI_FORMAT fmt, UINT samples, UINT bind, UINT misc = 0u) {
+      D3D11_TEXTURE2D_DESC d = { };
+      d.Width          = w;
+      d.Height         = h;
+      d.MipLevels      = mips;
+      d.ArraySize      = arr;
+      d.Format         = fmt;
+      d.SampleDesc     = { samples, 0u };
+      d.Usage          = D3D11_USAGE_DEFAULT;
+      d.BindFlags      = bind;
+      d.CPUAccessFlags = 0u;
+      d.MiscFlags      = misc;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> t;
+      d3d->CreateTexture2D(&d, nullptr, &t);
+      return t;
+    };
+
+    auto uploadSolid = [&] (ID3D11Texture2D* dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+      D3D11_TEXTURE2D_DESC d = { };
+      dst->GetDesc(&d);
+      std::vector<uint32_t> pixels(size_t(d.Width) * d.Height,
+        uint32_t(r) | (uint32_t(g) << 8) | (uint32_t(b) << 16) | (uint32_t(a) << 24));
+      ctx->UpdateSubresource(dst, 0u, nullptr, pixels.data(), d.Width * 4u, 0u);
+    };
+
+    // 1. Heterogeneous BindFlags: RT+SRV vs SRV+UAV vs copy-only (BindFlags == 0)
+    auto texRt   = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    auto texUav  = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    auto texCopy = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 0u);
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> hetRtv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> hetUav;
+    bool bindReady = texRt && texUav && texCopy
+      && SUCCEEDED(d3d->CreateRenderTargetView(texRt.Get(), nullptr, &hetRtv))
+      && SUCCEEDED(d3d->CreateUnorderedAccessView(texUav.Get(), nullptr, &hetUav));
+    Check(bindReady, "BD-447: heterogeneous bind-flag textures (RT+SRV, SRV+UAV, copy-only) created");
+
+    if (bindReady) {
+      const float red[4]   = { 1.0f, 0.0f, 0.0f, 1.0f };
+      const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+      ctx->ClearRenderTargetView(hetRtv.Get(), red);
+      ctx->ClearUnorderedAccessViewFloat(hetUav.Get(), green);
+      uploadSolid(texCopy.Get(), 0u, 0u, 255u, 255u);
+
+      ID3D11Resource* hetBind[3] = { texRt.Get(), texUav.Get(), texCopy.Get() };
+      if (CheckHr(engine->RotateResourceIdentities(hetBind, 3u),
+            "BD-447: RotateResourceIdentities across RT+SRV, SRV+UAV, and BindFlags=0")) {
+        auto p0 = readPixel(texRt.Get());
+        auto p1 = readPixel(texUav.Get());
+        auto p2 = readPixel(texCopy.Get());
+        Check(similar(p0, 0, 255, 0, 1) && similar(p1, 0, 0, 255, 1) && similar(p2, 255, 0, 0, 1),
+          "BD-447: heterogeneous bind-flag rotation moves contents accurately");
+
+        // Pre-existing RTV and UAV views must continue working cleanly on the rotated textures
+        const float yellow[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+        const float cyan[4]   = { 0.0f, 1.0f, 1.0f, 1.0f };
+        ctx->ClearRenderTargetView(hetRtv.Get(), yellow);
+        ctx->ClearUnorderedAccessViewFloat(hetUav.Get(), cyan);
+        auto a0 = readPixel(texRt.Get());
+        auto a1 = readPixel(texUav.Get());
+        auto a2 = readPixel(texCopy.Get());
+        Check(similar(a0, 255, 255, 0, 1) && similar(a1, 0, 255, 255, 1) && similar(a2, 255, 0, 0, 1),
+          "BD-447: pre-existing RTV and UAV write only their own logical textures after rotation");
+      }
+    }
+
+    // 2. Differing compatible formats: R8G8B8A8_TYPELESS vs R8G8B8A8_UNORM vs R8G8B8A8_UNORM_SRGB
+    auto texTypeless = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_TYPELESS, 1u,
+      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    auto texUnorm = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    auto texSrgb = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1u,
+      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    D3D11_RENDER_TARGET_VIEW_DESC typelessRtvDesc = { };
+    typelessRtvDesc.Format        = DXGI_FORMAT_R8G8B8A8_UNORM;
+    typelessRtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtvTypeless, rtvUnorm, rtvSrgb;
+    bool fmtReady = texTypeless && texUnorm && texSrgb
+      && SUCCEEDED(d3d->CreateRenderTargetView(texTypeless.Get(), &typelessRtvDesc, &rtvTypeless))
+      && SUCCEEDED(d3d->CreateRenderTargetView(texUnorm.Get(), nullptr, &rtvUnorm))
+      && SUCCEEDED(d3d->CreateRenderTargetView(texSrgb.Get(), nullptr, &rtvSrgb));
+    Check(fmtReady, "BD-447: compatible format family textures (TYPELESS, UNORM, UNORM_SRGB) created");
+
+    if (fmtReady) {
+      const float c0[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
+      const float c1[4] = { 0.75f, 0.25f, 0.50f, 1.0f };
+      const float c2[4] = { 0.50f, 0.00f, 0.25f, 1.0f };
+      ctx->ClearRenderTargetView(rtvTypeless.Get(), c0);
+      ctx->ClearRenderTargetView(rtvUnorm.Get(), c1);
+      ctx->ClearRenderTargetView(rtvSrgb.Get(), c2);
+      auto before0 = readPixel(texTypeless.Get());
+      auto before1 = readPixel(texUnorm.Get());
+      auto before2 = readPixel(texSrgb.Get());
+
+      ID3D11Resource* hetFmt[3] = { texTypeless.Get(), texUnorm.Get(), texSrgb.Get() };
+      if (CheckHr(engine->RotateResourceIdentities(hetFmt, 3u),
+            "BD-447: RotateResourceIdentities across TYPELESS, UNORM, and UNORM_SRGB")) {
+        auto after0 = readPixel(texTypeless.Get());
+        auto after1 = readPixel(texUnorm.Get());
+        auto after2 = readPixel(texSrgb.Get());
+        Check(after0 == before1 && after1 == before2 && after2 == before0,
+          "BD-447: compatible format family rotation preserves raw pixel bits");
+
+        const float magenta[4] = { 1.0f, 0.0f, 1.0f, 1.0f };
+        ctx->ClearRenderTargetView(rtvSrgb.Get(), magenta);
+        Check(similar(readPixel(texSrgb.Get()), 255, 0, 255, 1) && readPixel(texTypeless.Get()) == before1,
+          "BD-447: pre-existing sRGB RTV works cleanly after format-heterogeneous rotation");
+      }
+    }
+
+    // 3. LINEAR imported shell image <-> OPTIMAL DXVK-owned texture
+    {
+      D3D11_TEXTURE2D_DESC1 linDesc = { };
+      linDesc.Width         = hetW;
+      linDesc.Height        = hetH;
+      linDesc.MipLevels     = 1u;
+      linDesc.ArraySize     = 1u;
+      linDesc.Format        = DXGI_FORMAT_R8G8B8A8_UNORM;
+      linDesc.SampleDesc    = { 1u, 0u };
+      linDesc.Usage         = D3D11_USAGE_DEFAULT;
+      linDesc.BindFlags     = D3D11_BIND_SHADER_RESOURCE;
+      linDesc.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+
+      VkImageCreateInfo linInfo = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+      VkImage linVkImg = VK_NULL_HANDLE;
+      VkDeviceMemory linVkMem = VK_NULL_HANDLE;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> linTex;
+      auto optTex = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> optRtv;
+      bool linReady = dev2 && optTex && SUCCEEDED(d3d->CreateRenderTargetView(optTex.Get(), nullptr, &optRtv))
+        && SUCCEEDED(engine->GetImageCreateInfo(&linDesc, &linInfo));
+
+      if (linReady) {
+        linInfo.tiling = VK_IMAGE_TILING_LINEAR;
+        VkMemoryRequirements req = { };
+        linReady = vk.createImage(device, &linInfo, nullptr, &linVkImg) == VK_SUCCESS;
+        if (linReady) {
+          vk.getImageMemoryRequirements(device, linVkImg, &req);
+          VkMemoryAllocateInfo alloc = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+          alloc.allocationSize  = req.size;
+          alloc.memoryTypeIndex = memType;
+          linReady = vk.allocateMemory(device, &alloc, nullptr, &linVkMem) == VK_SUCCESS
+            && vk.bindImageMemory(device, linVkImg, linVkMem, 0u) == VK_SUCCESS
+            && SUCCEEDED(dev2->CreateTexture2DFromImage2(&linDesc, &linInfo, linVkImg, &linTex));
+        }
+      }
+
+      Check(linReady, "BD-447: LINEAR imported image and OPTIMAL engine texture created");
+
+      if (linReady) {
+        uploadSolid(linTex.Get(), 40u, 80u, 120u, 255u);
+        const float orange[4] = { 1.0f, 0.5f, 0.0f, 1.0f };
+        ctx->ClearRenderTargetView(optRtv.Get(), orange);
+
+        ID3D11Resource* pair[2] = { linTex.Get(), optTex.Get() };
+        if (CheckHr(engine->RotateResourceIdentities(pair, 2u),
+              "BD-447: RotateResourceIdentities between LINEAR imported and OPTIMAL texture")) {
+          auto lAfter = readPixel(linTex.Get());
+          auto oAfter = readPixel(optTex.Get());
+          Check(similar(lAfter, 255, 128, 0, 2) && similar(oAfter, 40, 80, 120, 1),
+            "BD-447: LINEAR <-> OPTIMAL rotation swaps contents accurately");
+
+          // Rotate back: linTex regains imported LINEAR image, optTex regains OPTIMAL RTV-capable storage
+          if (CheckHr(engine->RotateResourceIdentities(pair, 2u),
+                "BD-447: second LINEAR <-> OPTIMAL rotation restores ownership")) {
+            auto lBack = readPixel(linTex.Get());
+            auto oBack = readPixel(optTex.Get());
+            Check(similar(lBack, 40, 80, 120, 1) && similar(oBack, 255, 128, 0, 2),
+              "BD-447: round-trip LINEAR <-> OPTIMAL rotation preserves contents");
+
+            const float teal[4] = { 0.0f, 0.5f, 0.5f, 1.0f };
+            ctx->ClearRenderTargetView(optRtv.Get(), teal);
+            Check(similar(readPixel(optTex.Get()), 0, 128, 128, 2) && similar(readPixel(linTex.Get()), 40, 80, 120, 1),
+              "BD-447: OPTIMAL RTV works cleanly after round-trip with LINEAR imported image");
+          }
+        }
+
+        engine->WaitForResourceIdle(linTex.Get());
+        engine->WaitForResourceIdle(optTex.Get());
+      }
+
+      optRtv.Reset();
+      optTex.Reset();
+      linTex.Reset();
+      if (linVkImg) vk.destroyImage(device, linVkImg, nullptr);
+      if (linVkMem) vk.freeMemory(device, linVkMem, nullptr);
+    }
+
+    // 4. Invalid heterogeneous rotations must still return E_INVALIDARG
+    {
+      auto baseTex   = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, D3D11_BIND_SHADER_RESOURCE);
+      auto diffSize  = makeTex2D(hetW * 2u, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, D3D11_BIND_SHADER_RESOURCE);
+      auto diffMips  = makeTex2D(hetW, hetH, 2u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, D3D11_BIND_SHADER_RESOURCE);
+      auto diffArray = makeTex2D(hetW, hetH, 1u, 2u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, D3D11_BIND_SHADER_RESOURCE);
+      auto diffMsaa  = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, D3D11_BIND_RENDER_TARGET);
+      auto diffBpp   = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_R16G16B16A16_FLOAT, 1u, D3D11_BIND_SHADER_RESOURCE);
+      auto depthTex  = makeTex2D(hetW, hetH, 1u, 1u, DXGI_FORMAT_D32_FLOAT, 1u, D3D11_BIND_DEPTH_STENCIL);
+      D3D11_BUFFER_DESC bufDesc = { 256u, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0u, 0u, 0u };
+      Microsoft::WRL::ComPtr<ID3D11Buffer> buf;
+      d3d->CreateBuffer(&bufDesc, nullptr, &buf);
+
+      ID3D11Resource* nullElem[2]   = { baseTex.Get(), nullptr };
+      ID3D11Resource* badSize[2]    = { baseTex.Get(), diffSize.Get() };
+      ID3D11Resource* badMips[2]    = { baseTex.Get(), diffMips.Get() };
+      ID3D11Resource* badArray[2]   = { baseTex.Get(), diffArray.Get() };
+      ID3D11Resource* badMsaa[2]    = { baseTex.Get(), diffMsaa.Get() };
+      ID3D11Resource* badBpp[2]     = { baseTex.Get(), diffBpp.Get() };
+      ID3D11Resource* badDepth[2]   = { baseTex.Get(), depthTex.Get() };
+      ID3D11Resource* badBuf[2]     = { baseTex.Get(), buf.Get() };
+
+      Check(engine->RotateResourceIdentities(nullptr, 2u) == E_INVALIDARG, "BD-447: rejects null array");
+      Check(engine->RotateResourceIdentities(nullElem, 0u) == E_INVALIDARG, "BD-447: rejects zero count");
+      Check(engine->RotateResourceIdentities(nullElem, 2u) == E_INVALIDARG, "BD-447: rejects null element");
+      Check(engine->RotateResourceIdentities(badSize, 2u) == E_INVALIDARG, "BD-447: rejects mismatched extent");
+      Check(engine->RotateResourceIdentities(badMips, 2u) == E_INVALIDARG, "BD-447: rejects mismatched mipLevels");
+      Check(engine->RotateResourceIdentities(badArray, 2u) == E_INVALIDARG, "BD-447: rejects mismatched arraySize");
+      Check(engine->RotateResourceIdentities(badMsaa, 2u) == E_INVALIDARG, "BD-447: rejects mismatched sampleCount");
+      Check(engine->RotateResourceIdentities(badBpp, 2u) == E_INVALIDARG, "BD-447: rejects mismatched format byte size");
+      Check(engine->RotateResourceIdentities(badDepth, 2u) == E_INVALIDARG, "BD-447: rejects color vs depth-stencil");
+      Check(engine->RotateResourceIdentities(badBuf, 2u) == E_INVALIDARG, "BD-447: rejects buffer");
+    }
+  }
+
   // ---- ClearView on buffer RTVs: element ranges, swizzled and packed formats, the rest of the buffer kept ----
   {
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ctx1;

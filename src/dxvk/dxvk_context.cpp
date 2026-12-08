@@ -1312,24 +1312,335 @@ namespace dxvk {
   void DxvkContext::rotateImageStorage(
     const Rc<DxvkImage>*            images,
           size_t                    count) {
-    // invalidateImage only settles the image it is called for, after the
-    // previous one has already taken its storage. Apply deferred clears and
-    // return every image to its default layout before moving anything.
+    // Settle every image: end any active pass, apply deferred clears, and
+    // return every subresource to its default layout before moving storage.
     for (size_t i = 0u; i < count; i++)
       releaseExternalResource(Rc<DxvkPagedResource>(images[i]), images[i]->info().layout);
 
-    Rc<DxvkResourceAllocation> first = images[0u]->storage();
+    flushBarriers();
 
-    for (size_t i = 0u; i + 1u < count; i++)
-      invalidateImage(images[i], images[i + 1u]->storage(), images[i + 1u]->info().layout);
+    struct Snapshot {
+      Rc<DxvkResourceAllocation> storage;
+      DxvkImageCreateInfo        info;
+      small_vector<VkFormat, 8>  viewFormats;
+      VkImageLayout              layout        = VK_IMAGE_LAYOUT_UNDEFINED;
+      bool                       ownsImage     = false;
+      bool                       stableAddress = false;
+      bool                       unifiedLayout = false;
+    };
 
-    invalidateImage(images[count - 1u], std::move(first), images[0u]->info().layout);
+    small_vector<Snapshot, 4> snap(count);
 
-    // invalidateImage assumes fresh storage and resets tracking, which would
-    // let later layout transitions move to the init command buffer, ahead of
-    // earlier work in this command list on the same storage.
-    for (size_t i = 0u; i < count; i++)
+    for (size_t i = 0u; i < count; i++) {
+      const DxvkImageCreateInfo& info = images[i]->info();
+      snap[i].storage = images[i]->storage();
+      snap[i].info    = info;
+      snap[i].viewFormats.resize(info.viewFormatCount);
+
+      for (uint32_t f = 0u; f < info.viewFormatCount; f++)
+        snap[i].viewFormats[f] = info.viewFormats[f];
+
+      snap[i].layout        = images[i]->queryLayout(images[i]->getAvailableSubresources());
+      snap[i].ownsImage     = snap[i].storage->flags().test(DxvkAllocationFlag::OwnsImage);
+      snap[i].stableAddress = images[i]->m_stableAddress;
+      snap[i].unifiedLayout = images[i]->hasUnifiedLayout();
+    }
+
+    auto canAdoptStorage = [] (const Snapshot& dst, const Snapshot& src) {
+      if (src.info.format != dst.info.format
+       || (src.info.usage & dst.info.usage) != dst.info.usage
+       || (src.info.flags & dst.info.flags) != dst.info.flags)
+        return false;
+
+      for (VkFormat fmt : dst.viewFormats) {
+        if (fmt == src.info.format)
+          continue;
+
+        if (!(src.info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+          return false;
+
+        if (!src.viewFormats.empty()) {
+          bool found = false;
+
+          for (VkFormat srcFmt : src.viewFormats) {
+            if (srcFmt == fmt) {
+              found = true;
+              break;
+            }
+          }
+
+          if (!found)
+            return false;
+        }
+      }
+
+      return true;
+    };
+
+    auto supportsOptimal = [this] (const DxvkImageCreateInfo& info) {
+      DxvkFormatQuery query = { };
+      query.format = info.format;
+      query.type   = info.type;
+      query.tiling = VK_IMAGE_TILING_OPTIMAL;
+      query.usage  = info.usage;
+      query.flags  = info.flags;
+
+      auto limits = m_device->getFormatLimits(query);
+      return limits.has_value()
+          && info.extent.width  <= limits->maxExtent.width
+          && info.extent.height <= limits->maxExtent.height
+          && info.extent.depth  <= limits->maxExtent.depth
+          && info.mipLevels     <= limits->maxMipLevels
+          && info.numLayers     <= limits->maxArrayLayers
+          && (limits->sampleCounts & info.sampleCount) != 0u;
+    };
+
+    struct Plan {
+      Rc<DxvkResourceAllocation> targetStorage;
+      VkImageTiling              targetTiling   = VK_IMAGE_TILING_OPTIMAL;
+      VkImageLayout              targetLayout   = VK_IMAGE_LAYOUT_GENERAL;
+      VkImageLayout              assignedLayout = VK_IMAGE_LAYOUT_GENERAL;
+      VkBool32                   targetShared   = VK_FALSE;
+      bool                       targetStable   = false;
+      bool                       targetUnified  = false;
+      bool                       needsCopy      = false;
+    };
+
+    small_vector<Plan, 4> plans(count);
+    bool anyCopy = false;
+
+    for (size_t i = 0u; i < count; i++) {
+      const size_t srcIdx = (i + 1u) % count;
+      const Snapshot& dst = snap[i];
+      const Snapshot& src = snap[srcIdx];
+      Plan& plan = plans[i];
+
+      if (!src.ownsImage) {
+        // External / shell-owned image (RuntimeSurface): preserve the exact
+        // VkImage handle and keep the DxvkImage non-relocatable so it remains
+        // bound to the WDDM kernel allocation.
+        plan.targetStorage  = src.storage;
+        plan.targetTiling   = src.info.tiling;
+        plan.targetLayout   = src.info.layout;
+        plan.assignedLayout = src.layout;
+        plan.targetShared   = src.info.shared;
+        plan.targetStable   = true;
+        plan.targetUnified  = src.unifiedLayout;
+      } else if (canAdoptStorage(dst, src)) {
+        // Zero-copy adoption of a compatible DXVK-owned storage.
+        plan.targetStorage  = src.storage;
+        plan.targetTiling   = src.info.tiling;
+        plan.targetShared   = src.info.shared;
+        plan.targetStable   = false;
+        plan.targetUnified  = (plan.targetTiling == VK_IMAGE_TILING_OPTIMAL)
+                           && images[i]->canUseUnifiedLayout(*m_device);
+        plan.targetLayout   = plan.targetUnified
+          ? VK_IMAGE_LAYOUT_GENERAL
+          : (dst.ownsImage ? dst.info.layout : VK_IMAGE_LAYOUT_GENERAL);
+        plan.assignedLayout = src.layout;
+      } else {
+        // Heterogeneous format, usage, flags, view formats, or tiling on a
+        // DXVK-owned source: allocate fresh storage matching slot i's own
+        // descriptor and preserve contents with a GPU image copy.
+        plan.targetTiling  = dst.ownsImage
+          ? dst.info.tiling
+          : (supportsOptimal(dst.info) ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR);
+        plan.targetShared  = VK_FALSE;
+        plan.targetStable  = false;
+        plan.targetUnified = (plan.targetTiling == VK_IMAGE_TILING_OPTIMAL)
+                          && images[i]->canUseUnifiedLayout(*m_device);
+        plan.targetLayout  = plan.targetUnified
+          ? VK_IMAGE_LAYOUT_GENERAL
+          : (dst.ownsImage ? dst.info.layout : VK_IMAGE_LAYOUT_GENERAL);
+
+        images[i]->setRotatedStorageProperties(plan.targetTiling, plan.targetLayout,
+          plan.targetShared, plan.targetStable, plan.targetUnified);
+        plan.targetStorage = images[i]->allocateStorage();
+        images[i]->setRotatedStorageProperties(dst.info.tiling, dst.info.layout,
+          dst.info.shared, dst.stableAddress, dst.unifiedLayout);
+
+        if (!plan.targetStorage)
+          return;
+
+        plan.needsCopy      = (src.layout != VK_IMAGE_LAYOUT_UNDEFINED);
+        plan.assignedLayout = plan.needsCopy ? plan.targetLayout : VK_IMAGE_LAYOUT_UNDEFINED;
+        anyCopy            |= plan.needsCopy;
+      }
+    }
+
+    if (anyCopy) {
+      small_vector<VkImageMemoryBarrier2, 8> preBarriers;
+      small_vector<VkImageMemoryBarrier2, 4> postBarriers;
+
+      for (size_t i = 0u; i < count; i++) {
+        if (!plans[i].needsCopy)
+          continue;
+
+        const size_t srcIdx = (i + 1u) % count;
+        const Snapshot& src = snap[srcIdx];
+        const Plan& plan    = plans[i];
+
+        VkImageSubresourceRange range = images[i]->getAvailableSubresources();
+        if (src.info.type == VK_IMAGE_TYPE_3D) {
+          range.baseArrayLayer = 0u;
+          range.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+        }
+
+        VkImageLayout srcCopyLayout = (src.unifiedLayout || src.info.tiling == VK_IMAGE_TILING_LINEAR)
+          ? VK_IMAGE_LAYOUT_GENERAL
+          : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkImageLayout dstCopyLayout = (plan.targetUnified || plan.targetTiling == VK_IMAGE_TILING_LINEAR)
+          ? VK_IMAGE_LAYOUT_GENERAL
+          : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+
+        VkImageMemoryBarrier2 srcBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+        srcBarrier.srcStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        srcBarrier.srcAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        srcBarrier.dstStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        srcBarrier.dstAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT;
+        srcBarrier.oldLayout           = src.layout;
+        srcBarrier.newLayout           = srcCopyLayout;
+        srcBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        srcBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        srcBarrier.image               = src.storage->getImageInfo().image;
+        srcBarrier.subresourceRange    = range;
+        preBarriers.push_back(srcBarrier);
+
+        VkImageMemoryBarrier2 dstBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+        dstBarrier.srcStageMask        = VK_PIPELINE_STAGE_2_NONE;
+        dstBarrier.srcAccessMask       = VK_ACCESS_2_NONE;
+        dstBarrier.dstStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        dstBarrier.dstAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        dstBarrier.oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED;
+        dstBarrier.newLayout           = dstCopyLayout;
+        dstBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        dstBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        dstBarrier.image               = plan.targetStorage->getImageInfo().image;
+        dstBarrier.subresourceRange    = range;
+        preBarriers.push_back(dstBarrier);
+      }
+
+      VkDependencyInfo preDep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+      preDep.imageMemoryBarrierCount = preBarriers.size();
+      preDep.pImageMemoryBarriers    = preBarriers.data();
+      m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &preDep);
+
+      for (size_t i = 0u; i < count; i++) {
+        if (!plans[i].needsCopy)
+          continue;
+
+        const size_t srcIdx = (i + 1u) % count;
+        const Snapshot& src = snap[srcIdx];
+        const Plan& plan    = plans[i];
+
+        const DxvkFormatInfo* formatInfo = images[i]->formatInfo();
+        uint32_t planeCount = formatInfo->flags.test(DxvkFormatFlag::MultiPlane)
+          ? vk::getPlaneCount(formatInfo->aspectMask) : 1u;
+
+        small_vector<VkImageCopy2, 16> regions;
+
+        for (uint32_t p = 0u; p < planeCount; p++) {
+          for (uint32_t m = 0u; m < src.info.mipLevels; m++) {
+            VkImageCopy2 region = { VK_STRUCTURE_TYPE_IMAGE_COPY_2 };
+            region.srcSubresource.aspectMask     = planeCount > 1u ? vk::getPlaneAspect(p) : formatInfo->aspectMask;
+            region.srcSubresource.mipLevel       = m;
+            region.srcSubresource.baseArrayLayer = 0u;
+            region.srcSubresource.layerCount     = src.info.numLayers;
+            region.dstSubresource                = region.srcSubresource;
+            region.extent                        = util::computeMipLevelExtent(src.info.extent, m);
+
+            if (planeCount > 1u) {
+              region.extent.width  /= formatInfo->planes[p].blockSize.width;
+              region.extent.height /= formatInfo->planes[p].blockSize.height;
+            }
+
+            regions.push_back(region);
+          }
+        }
+
+        VkImageLayout srcCopyLayout = (src.unifiedLayout || src.info.tiling == VK_IMAGE_TILING_LINEAR)
+          ? VK_IMAGE_LAYOUT_GENERAL
+          : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkImageLayout dstCopyLayout = (plan.targetUnified || plan.targetTiling == VK_IMAGE_TILING_LINEAR)
+          ? VK_IMAGE_LAYOUT_GENERAL
+          : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+
+        VkCopyImageInfo2 copy = { VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2 };
+        copy.srcImage       = src.storage->getImageInfo().image;
+        copy.srcImageLayout = srcCopyLayout;
+        copy.dstImage       = plan.targetStorage->getImageInfo().image;
+        copy.dstImageLayout = dstCopyLayout;
+        copy.regionCount    = regions.size();
+        copy.pRegions       = regions.data();
+        m_cmd->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &copy);
+
+        VkImageSubresourceRange range = images[i]->getAvailableSubresources();
+        if (src.info.type == VK_IMAGE_TYPE_3D) {
+          range.baseArrayLayer = 0u;
+          range.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+        }
+
+        VkImageMemoryBarrier2 postBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+        postBarrier.srcStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        postBarrier.srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        postBarrier.dstStageMask        = images[i]->info().stages;
+        postBarrier.dstAccessMask       = images[i]->info().access;
+        postBarrier.oldLayout           = dstCopyLayout;
+        postBarrier.newLayout           = plan.targetLayout;
+        postBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        postBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        postBarrier.image               = plan.targetStorage->getImageInfo().image;
+        postBarrier.subresourceRange    = range;
+        postBarriers.push_back(postBarrier);
+      }
+
+      VkDependencyInfo postDep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+      postDep.imageMemoryBarrierCount = postBarriers.size();
+      postDep.pImageMemoryBarriers    = postBarriers.data();
+      m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &postDep);
+    }
+
+    for (size_t i = 0u; i < count; i++) {
+      const Plan& plan = plans[i];
+      VkImageUsageFlags usage = images[i]->info().usage;
+
+      if (usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))
+        m_descriptorState.dirtyViews(images[i]->getShaderStages());
+
+      if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        for (uint32_t a = 0u; a < m_state.om.framebufferInfo.numAttachments(); a++) {
+          if (m_state.om.framebufferInfo.getAttachment(a).view->image() == images[i]) {
+            m_flags.set(DxvkContextFlag::GpDirtyRenderTargets);
+            break;
+          }
+        }
+      }
+
+      images[i]->setRotatedStorageProperties(plan.targetTiling, plan.targetLayout,
+        plan.targetShared, plan.targetStable, plan.targetUnified);
+
+      Rc<DxvkResourceAllocation> prev = images[i]->assignStorage(Rc<DxvkResourceAllocation>(plan.targetStorage));
+      m_cmd->track(std::move(prev));
+
+      images[i]->trackLayout(images[i]->getAvailableSubresources(), plan.assignedLayout);
+
+      if (plan.assignedLayout != images[i]->info().layout) {
+        if (plan.assignedLayout == VK_IMAGE_LAYOUT_UNDEFINED
+         || plan.assignedLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+          transitionImageLayout(DxvkCmdBuffer::ExecBuffer, *images[i],
+            images[i]->getAvailableSubresources(),
+            images[i]->info().stages, images[i]->info().access, images[i]->info().layout,
+            images[i]->info().stages, images[i]->info().access,
+            plan.assignedLayout == VK_IMAGE_LAYOUT_UNDEFINED);
+          flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
+        } else {
+          m_nonDefaultLayoutImages.emplace_back(images[i]);
+        }
+      }
+
+      images[i]->resetTracking();
       m_cmd->track(images[i], DxvkAccess::Write);
+    }
   }
 
 

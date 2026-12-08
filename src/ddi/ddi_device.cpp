@@ -823,17 +823,51 @@ namespace dxvk::ddi {
   }
 
 
+  static bool AreImagesRotationCompatible(
+    const DxvkImage&                        A,
+    const DxvkImage&                        B) {
+    const DxvkImageCreateInfo& ia = A.info();
+    const DxvkImageCreateInfo& ib = B.info();
+
+    if (ia.type != ib.type
+     || ia.sampleCount != ib.sampleCount
+     || ia.extent.width != ib.extent.width
+     || ia.extent.height != ib.extent.height
+     || ia.extent.depth != ib.extent.depth
+     || ia.numLayers != ib.numLayers
+     || ia.mipLevels != ib.mipLevels)
+      return false;
+
+    if (ia.format == ib.format)
+      return true;
+
+    const DxvkFormatInfo* fa = A.formatInfo();
+    const DxvkFormatInfo* fb = B.formatInfo();
+
+    if (!fa || !fb || fa->aspectMask != fb->aspectMask)
+      return false;
+
+    // Multi-plane and depth/stencil formats require an exact Vulkan format match.
+    if (fa->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
+      return false;
+
+    // Single-plane color formats are compatible when texel block size and geometry match.
+    return fa->elementSize == fb->elementSize
+        && fa->blockSize.width == fb->blockSize.width
+        && fa->blockSize.height == fb->blockSize.height
+        && fa->blockSize.depth == fb->blockSize.depth;
+  }
+
+
   HRESULT STDMETHODCALLTYPE Bc250DxvkDevice::RotateResourceIdentities(
           ID3D11Resource* const*            ppResources,
           UINT                              Count) {
     if (!ppResources || !Count)
       return E_INVALIDARG;
 
-    if (Count == 1u)
-      return S_OK;
-
-    // DXGI rotates the buffers of one swap chain, which are identical; storage can only move between images
-    // that agree on everything Vulkan views and copies depend on.
+    // WDDM 2.4 eFSE heterogeneous RotateResourceIdentities rotates textures whose
+    // dimensions, mips, layers, samples, and format block geometry agree, even when
+    // bind flags, usage, view formats, layout, or tiling differ.
     small_vector<Rc<DxvkImage>, 4> images;
 
     for (UINT i = 0u; i < Count; i++) {
@@ -844,17 +878,11 @@ namespace dxvk::ddi {
 
       Rc<DxvkImage> image = texture->GetImage();
 
-      if (i) {
-        const DxvkImageCreateInfo& a = images[0]->info();
-        const DxvkImageCreateInfo& b = image->info();
+      if (!image || (image->info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+        return E_INVALIDARG;
 
-        // Usage is compared as it is now: the context may have widened it on one image and not the others
-        if (a.type != b.type || a.format != b.format || a.flags != b.flags || a.usage != b.usage
-         || a.sampleCount != b.sampleCount || a.extent.width != b.extent.width
-         || a.extent.height != b.extent.height || a.extent.depth != b.extent.depth
-         || a.numLayers != b.numLayers || a.mipLevels != b.mipLevels || a.tiling != b.tiling
-         || a.layout != b.layout || a.viewFormatCount != b.viewFormatCount
-         || !std::equal(a.viewFormats, a.viewFormats + a.viewFormatCount, b.viewFormats))
+      if (i) {
+        if (!AreImagesRotationCompatible(*images[0], *image))
           return E_INVALIDARG;
 
         for (const auto& other : images) {
@@ -866,8 +894,11 @@ namespace dxvk::ddi {
       images.push_back(std::move(image));
     }
 
+    if (Count == 1u)
+      return S_OK;
+
     m_context->RotateImageStorage(images.data(), images.size());
-    return S_OK;
+    return CheckDeviceStatus();
   }
 
 

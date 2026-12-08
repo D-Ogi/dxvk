@@ -897,6 +897,13 @@ namespace dxvk {
 
     bool canUseUnifiedLayout(const DxvkDevice& device) const;
 
+    void setRotatedStorageProperties(
+            VkImageTiling         tiling,
+            VkImageLayout         layout,
+            VkBool32              shared,
+            bool                  stableAddress,
+            bool                  unifiedLayout);
+
     uint32_t computeSubresourceIndex(const VkImageSubresource& subresource) const {
       return subresource.arrayLayer
         + m_info.numLayers * (subresource.mipLevel
