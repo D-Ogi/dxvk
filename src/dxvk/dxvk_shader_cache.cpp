@@ -911,23 +911,55 @@ namespace dxvk {
   Rc<DxvkShaderCache> DxvkShaderCache::getInstance(const std::string& directory,
     bool (*accessAllowed)()) {
     try {
-      if (accessAllowed && !accessAllowed()) return nullptr;
-      std::lock_guard lock(s_instance.mutex);
-      if (!s_instance.instance)
-        s_instance.instance = new DxvkShaderCache(directory, accessAllowed);
-      if (s_instance.instance->m_directory != directory || s_instance.instance->m_accessAllowed != accessAllowed)
+      if (accessAllowed && !accessAllowed())
         return nullptr;
+
+      std::unique_lock lock(s_instance.mutex);
+
+      while (s_instance.instance) {
+        auto useCount = s_instance.instance->m_useCount.load();
+
+        while (useCount) {
+          if (s_instance.instance->m_directory != directory || s_instance.instance->m_accessAllowed != accessAllowed)
+            return nullptr;
+
+          // Try to acquire reference from a non-zero ref count to
+          // ensure the object doesn't get destroyed in the meantime
+          if (s_instance.instance->m_useCount.compare_exchange_strong(useCount, useCount + 1u))
+            return Rc<DxvkShaderCache>::unsafeCreate(s_instance.instance);
+        }
+
+        // If the ref count is zero, don't try to revive the object to avoid
+        // weird data races. Instead, wait for the object to get torn down
+        // and potentially recreated by another thread.
+        // Can't compare the pointers directly since a new cache might get
+        // the exact same pointer.
+        s_instance.cond.wait(lock, [&, cVersion = s_instance.version] {
+          return s_instance.version != cVersion;
+        });
+      }
+
+      s_instance.instance = new DxvkShaderCache(directory, accessAllowed);
+      s_instance.version += 1u;
+      s_instance.cond.notify_one();
       return s_instance.instance;
-    } catch (...) { return nullptr; }
+    } catch (...) {
+      return nullptr;
+    }
   }
 
 
   void DxvkShaderCache::freeInstance() {
     std::lock_guard lock(s_instance.mutex);
-    // Serialize the final decrement with getInstance's possible revival. Two
-    // delayed final decrements must not both try to destroy the same instance.
-    if (m_useCount.fetch_sub(1u) != 1u) return;
-    if (s_instance.instance == this) s_instance.instance = nullptr;
+
+    if (s_instance.instance == this) {
+      s_instance.instance = nullptr;
+      s_instance.version += 1u;
+      s_instance.cond.notify_one();
+    }
+
+    // Keep lock, we want to ensure all files are unlocked before
+    // any other thread can recreate the shader cache.
     delete this;
   }
 

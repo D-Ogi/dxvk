@@ -23,6 +23,7 @@ namespace dxvk {
         vrGraphics > vrTransfer ? vrGraphics : vrTransfer));
     }
 
+    // Start threads only when everything else is initialized.
     // In inline mode, the calling thread submits and retires
     // command lists itself, see submitInline and finishInline.
     if (!m_inline) {
@@ -60,18 +61,15 @@ namespace dxvk {
   
   void DxvkSubmissionQueue::submit(
           DxvkSubmitInfo            submitInfo,
-          DxvkLatencyInfo           latencyInfo,
-          DxvkSubmitStatus*         status) {
+          uint64_t                  submissionId) {
     if (m_inline) {
       DxvkSubmitEntry entry = { };
-      entry.status = status;
+      entry.timeline = submissionId;
       entry.submit = std::move(submitInfo);
-      entry.latency = std::move(latencyInfo);
 
       submitInline(std::move(entry));
       return;
     }
-
     std::unique_lock<dxvk::mutex> lock(m_mutex);
 
     m_finishCond.wait(lock, [this] {
@@ -79,9 +77,8 @@ namespace dxvk {
     });
 
     DxvkSubmitEntry entry = { };
-    entry.status = status;
+    entry.timeline = submissionId;
     entry.submit = std::move(submitInfo);
-    entry.latency = std::move(latencyInfo);
 
     m_submitQueue.push(std::move(entry));
     m_appendCond.notify_all();
@@ -89,13 +86,9 @@ namespace dxvk {
 
 
   void DxvkSubmissionQueue::present(
-          DxvkPresentInfo           presentInfo,
-          DxvkLatencyInfo           latencyInfo,
-          DxvkSubmitStatus*         status) {
+          DxvkPresentInfo           presentInfo) {
     DxvkSubmitEntry entry = { };
-    entry.status  = status;
     entry.present = std::move(presentInfo);
-    entry.latency = std::move(latencyInfo);
 
     if (m_inline) {
       submitInline(std::move(entry));
@@ -109,17 +102,12 @@ namespace dxvk {
   }
 
 
-  void DxvkSubmissionQueue::synchronizeSubmission(
-          DxvkSubmitStatus*   status) {
+  void DxvkSubmissionQueue::synchronizeSubmission(uint64_t submissionId) {
     // Inline submissions complete before submit returns
     if (m_inline)
       return;
 
-    std::unique_lock<dxvk::mutex> lock(m_mutex);
-
-    m_submitCond.wait(lock, [status] {
-      return status->result.load() != VK_NOT_READY;
-    });
+    m_submitTimeline.wait(submissionId);
   }
 
 
@@ -170,67 +158,57 @@ namespace dxvk {
   }
 
 
-  void DxvkSubmissionQueue::executeEntry(
+  void DxvkSubmissionQueue::setSubmissionTimeout(uint64_t timeout) {
+    std::unique_lock<dxvk::mutex> lock(m_mutex);
+    m_submissionTimeout = timeout;
+  }
+
+
+  VkResult DxvkSubmissionQueue::executeEntry(
           DxvkSubmitEntry&    entry) {
-    // Submit command buffer to device
-    if (m_lastError != VK_ERROR_DEVICE_LOST) {
+    // Submit command buffer to device. Don't submit anything after
+    // device loss so that drivers get a chance to recover
+    VkResult status = m_lastError;
+
+    if (status != VK_ERROR_DEVICE_LOST) {
       std::lock_guard<dxvk::mutex> lock(m_mutexQueue);
 
       if (m_callback)
         m_callback(true);
 
       if (entry.submit.cmdList != nullptr) {
-        if (entry.latency.tracker) {
-          entry.latency.tracker->notifyQueueSubmit(entry.latency.frameId);
-
-          if (!m_trackedSubmitId && entry.latency.frameId > m_trackedPresentId)
-            m_trackedSubmitId = entry.latency.frameId;
-        }
-
-        entry.result = entry.submit.cmdList->submit(
-          m_semaphores, m_timelines, m_trackedSubmitId);
+        status = entry.submit.cmdList->submit(
+          m_semaphores, m_timelines);
         entry.timelines = m_timelines;
       } else if (entry.present.presenter != nullptr) {
-        if (entry.latency.tracker)
-          entry.latency.tracker->notifyQueuePresentBegin(entry.latency.frameId);
-
-        entry.result = entry.present.presenter->presentImage(
-          entry.present.frameId, entry.latency.tracker,
-          entry.present.rects.size(), entry.present.rects.data());
-
-        if (entry.latency.tracker) {
-          entry.latency.tracker->notifyQueuePresentEnd(
-            entry.latency.frameId, entry.result);
-
-          m_trackedPresentId = entry.latency.frameId;
-          m_trackedSubmitId = 0u;
-        }
+        status = entry.present.presenter->presentImage(entry.present.frameId,
+          entry.present.latencyFrameId, entry.present.rects.size(),
+          entry.present.rects.data());
       }
 
       if (m_callback)
         m_callback(false);
-    } else {
-      // Don't submit anything after device loss
-      // so that drivers get a chance to recover
-      entry.result = VK_ERROR_DEVICE_LOST;
     }
 
-    if (entry.status)
-      entry.status->result = entry.result;
+    if (entry.timeline)
+      m_submitTimeline.signal(entry.timeline);
 
-    if (entry.result == VK_ERROR_DEVICE_LOST && m_checkpoints)
+    if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
       m_checkpoints->printHangInfo();
+
+    return status;
   }
 
 
   bool DxvkSubmissionQueue::forwardEntry(
-          DxvkSubmitEntry&    entry) {
-    bool doForward = (entry.result == VK_SUCCESS) ||
-      (entry.present.presenter != nullptr && entry.result != VK_ERROR_DEVICE_LOST);
+          DxvkSubmitEntry&    entry,
+          VkResult            status) {
+    bool doForward = (status == VK_SUCCESS) ||
+      (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);
 
     if (!doForward) {
-      Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", entry.result));
-      m_lastError = entry.result;
+      Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
+      m_lastError = status;
     }
 
     return doForward;
@@ -252,12 +230,12 @@ namespace dxvk {
         break;
     }
 
-    executeEntry(entry);
+    VkResult status = executeEntry(entry);
 
-    if (forwardEntry(entry)) {
+    if (forwardEntry(entry, status)) {
       std::lock_guard<dxvk::mutex> lock(m_mutex);
       m_finishQueue.push(std::move(entry));
-    } else if (m_lastError != VK_ERROR_DEVICE_LOST) {
+    } else if (status != VK_ERROR_DEVICE_LOST) {
       m_device->waitForIdle();
     }
 
@@ -271,8 +249,10 @@ namespace dxvk {
 
   bool DxvkSubmissionQueue::finishInline(bool wait) {
     DxvkSubmitEntry entry;
+    uint64_t submissionTimeout = ~0ull;
 
     { std::lock_guard<dxvk::mutex> lock(m_mutex);
+      submissionTimeout = m_submissionTimeout;
 
       if (m_finishQueue.empty())
         return false;
@@ -297,7 +277,7 @@ namespace dxvk {
       entry = std::move(front);
     }
 
-    finishEntry(entry);
+    finishEntry(entry, submissionTimeout);
     return true;
   }
 
@@ -320,22 +300,15 @@ namespace dxvk {
         entry = std::move(m_submitQueue.front());
       }
 
-      executeEntry(entry);
+      VkResult status = executeEntry(entry);
 
       // On success, pass it on to the queue thread
       { std::unique_lock<dxvk::mutex> lock(m_mutex);
 
-        bool doForward = (entry.result == VK_SUCCESS) ||
-          (entry.present.presenter != nullptr && entry.result != VK_ERROR_DEVICE_LOST);
-
-        if (doForward) {
+        if (forwardEntry(entry, status)) {
           m_finishQueue.push(std::move(entry));
-        } else {
-          Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", entry.result));
-          m_lastError = entry.result;
-
-          if (m_lastError != VK_ERROR_DEVICE_LOST)
-            m_device->waitForIdle();
+        } else if (status != VK_ERROR_DEVICE_LOST) {
+          m_device->waitForIdle();
         }
 
         m_submitQueue.pop();
@@ -354,6 +327,7 @@ namespace dxvk {
 
     while (!m_stopped.load()) {
       std::unique_lock<dxvk::mutex> lock(m_mutex);
+      uint64_t submissionTimeout = m_submissionTimeout;
 
       if (m_finishQueue.empty()) {
         auto t0 = dxvk::high_resolution_clock::now();
@@ -372,13 +346,14 @@ namespace dxvk {
       DxvkSubmitEntry entry = std::move(m_finishQueue.front());
       lock.unlock();
 
-      finishEntry(entry);
+      finishEntry(entry, submissionTimeout);
     }
   }
 
 
   void DxvkSubmissionQueue::finishEntry(
-          DxvkSubmitEntry&    entry) {
+          DxvkSubmitEntry&    entry,
+          uint64_t            submissionTimeout) {
     auto vk = m_device->vkd();
 
     if (entry.submit.cmdList != nullptr) {
@@ -388,18 +363,19 @@ namespace dxvk {
         std::array<VkSemaphore, 2> semaphores = { m_semaphores.graphics, m_semaphores.transfer };
         std::array<uint64_t, 2> timelines = { entry.timelines.graphics, entry.timelines.transfer };
 
-        if (entry.latency.tracker)
-          entry.latency.tracker->notifyGpuExecutionBegin(entry.latency.frameId);
-
         VkSemaphoreWaitInfo waitInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
         waitInfo.semaphoreCount = semaphores.size();
         waitInfo.pSemaphores = semaphores.data();
         waitInfo.pValues = timelines.data();
 
-        status = vk->vkWaitSemaphores(vk->device(), &waitInfo, ~0ull);
+        // Treat a timeout here as DEVICE_LOST. Sometimes we just don't get
+        // DEVICE_LOST from the driver for some reason.
+        status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
 
-        if (entry.latency.tracker && status == VK_SUCCESS)
-          entry.latency.tracker->notifyGpuExecutionEnd(entry.latency.frameId);
+        if (status == VK_TIMEOUT) {
+          Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
+          status = VK_ERROR_DEVICE_LOST;
+        }
       }
 
       if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
@@ -416,8 +392,8 @@ namespace dxvk {
     } else if (entry.present.presenter != nullptr) {
       // Signal the frame and then immediately destroy the reference.
       // This is necessary since the front-end may want to explicitly
-      // destroy the presenter object.
-      entry.present.presenter->signalFrame(entry.present.frameId, entry.latency.tracker);
+      // destroy the presenter object. 
+      entry.present.presenter->signalFrame(entry.present.frameId);
       entry.present.presenter = nullptr;
     }
 

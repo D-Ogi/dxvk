@@ -17,6 +17,7 @@ namespace dxvk::hud {
     addItem<HudVersionItem>("version", -1);
     addItem<HudDeviceInfoItem>("devinfo", -1, m_device);
     addItem<HudFpsItem>("fps", -1);
+    addItem<HudLatencyItem>("latency", -1);
     addItem<HudFrameTimeItem>("frametimes", -1, device, &m_renderer);
     addItem<HudSubmissionStatsItem>("submissions", -1, device);
     addItem<HudDrawCallStatsItem>("drawcalls", -1, device);
@@ -35,8 +36,13 @@ namespace dxvk::hud {
   }
 
 
+  void Hud::update(Presenter& presenter) {
+    m_hudItems.update(&presenter);
+  }
+
+
   void Hud::update() {
-    m_hudItems.update();
+    m_hudItems.update(nullptr);
   }
 
 

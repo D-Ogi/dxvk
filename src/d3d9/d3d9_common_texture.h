@@ -82,7 +82,8 @@ namespace dxvk {
             IUnknown*                 pInterface,
       const D3D9_COMMON_TEXTURE_DESC* pDesc,
             D3DRESOURCETYPE           ResourceType,
-            HANDLE*                   pSharedHandle);
+            HANDLE*                   pSharedHandle,
+            void*                     pImportedPointer);
 
     ~D3D9CommonTexture();
 
@@ -161,7 +162,9 @@ namespace dxvk {
      */
     void* GetData(UINT Subresource);
 
-    const Rc<DxvkBuffer>& GetBuffer();
+    const Rc<DxvkBuffer>& GetBuffer() const {
+      return m_buffer;
+    }
 
     DxvkBufferSlice GetBufferSlice(UINT Subresource);
 
@@ -372,7 +375,7 @@ namespace dxvk {
 
     D3DPOOL GetPool() const { return m_desc.Pool; }
 
-    const D3D9_VK_FORMAT_MAPPING& GetMapping() { return m_mapping; }
+    const D3D9_VK_FORMAT_MAPPING& GetMapping() const { return m_mapping; }
 
     void SetLocked(UINT Subresource, bool value) { m_locked.set(Subresource, value); }
 
@@ -383,6 +386,8 @@ namespace dxvk {
     void SetNeedsReadback(UINT Subresource, bool value) { m_needsReadback.set(Subresource, value); }
 
     bool NeedsReadback(UINT Subresource) const { return m_needsReadback.get(Subresource); }
+
+    bool NeedsAnyReadback() const { return m_needsReadback.any(); }
 
     void MarkAllNeedReadback() { m_needsReadback.setAll(); }
 
@@ -412,7 +417,6 @@ namespace dxvk {
     void SetNeedsUpload(UINT Subresource, bool upload) { m_needsUpload.set(Subresource, upload); }
     bool NeedsUpload(UINT Subresource) const { return m_needsUpload.get(Subresource); }
     bool NeedsAnyUpload() { return m_needsUpload.any(); }
-    void ClearNeedsUpload() { return m_needsUpload.clearAll();  }
 
     void SetNeedsMipGen(bool value) { m_needsMipGen = value; }
     bool NeedsMipGen() const { return m_needsMipGen; }
@@ -496,25 +500,30 @@ namespace dxvk {
     }
 
     /**
-     * \brief Mip level
-     * \returns Size of packed mip level in bytes
+     * \brief Subresource size
+     * \returns Size of packed subresource level in bytes
      */
-    VkDeviceSize GetMipSize(UINT Subresource) const;
+    VkDeviceSize GetSubresourceSize(UINT Subresource) const;
 
     uint32_t GetTotalSize() const {
-      return m_totalSize;
+      // Add a tiny amount of padding at the end because some games read/write OOB
+      // Medieval: Total War 1 for example seems to have an off-by-one bug in copying data for a managed texture.
+      return align(m_totalSize + 1, CACHE_LINE_SIZE);
     }
 
     /**
      * \brief Creates a buffer
      * Creates the mapping buffer if necessary
      * \param [in] Initialize Whether to copy over existing data (or clear if there is no data)
-     * \param [in] Size The size of the buffer
      * \returns Whether an allocation happened
      */
-    void CreateBuffer(bool Initialize, uint32_t Size);
+    const Rc<DxvkBuffer>& EnsureBufferExists(bool Initialize = true);
 
     ID3D9VkInteropTexture* GetVkInterop() { return &m_d3d9Interop; }
+
+    void* GetImportedPointer() const { return m_importedPointer; }
+
+    void CopyBufferToImportedPointer();
 
   private:
 
@@ -533,7 +542,7 @@ namespace dxvk {
 
     D3D9SubresourceArray<
       uint32_t>                   m_memoryOffset = { };
-    
+
     uint32_t                      m_totalSize = 0;
 
     D3D9_VK_FORMAT_MAPPING        m_mapping;
@@ -563,6 +572,8 @@ namespace dxvk {
     std::array<D3DBOX, 6>         m_dirtyBoxes;
 
     D3D9VkInteropTexture          m_d3d9Interop;
+
+    void*                         m_importedPointer = nullptr;
 
     Rc<DxvkImage> CreatePrimaryImage(D3DRESOURCETYPE ResourceType, HANDLE* pSharedHandle) const;
 

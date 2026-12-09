@@ -27,6 +27,8 @@ namespace dxvk::hud {
      * Updates the data to display.
      * Should be called once per frame.
      */
+    void update(Presenter& presenter);
+
     void update();
 
     /**
