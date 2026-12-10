@@ -22,6 +22,8 @@ namespace dxvk {
     /// Skip the OpenVR and OpenXR extension providers (a system
     /// driver must not initialize a VR runtime inside the process)
     bool                      disableVrXr     = false;
+    /// Optional per-device configuration overrides (ABI 1.10, "key = value" lines)
+    const char*               configOverrides = nullptr;
   };
 
 

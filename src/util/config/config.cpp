@@ -4,6 +4,7 @@
 #include <sstream>
 #include <iostream>
 #include <regex>
+#include <string_view>
 #include <utility>
 
 #include "config.h"
@@ -1786,6 +1787,71 @@ namespace dxvk {
 
       for(auto l : str::split(confLine, ";"))
         parseUserConfigLine(config, ctx, std::string(l.data(), l.size()));
+    }
+
+    return config;
+  }
+
+
+  Config Config::parseOverrides(const char* text) {
+    Config config;
+    if (!text || !*text)
+      return config;
+
+    const std::string_view input(text);
+    size_t start = 0u;
+    bool inQuotes = false;
+
+    auto parseEntry = [&] (size_t begin, size_t end) {
+      std::string line(input.substr(begin, end - begin));
+      size_t n = skipWhitespace(line, 0u);
+      if (n >= line.size() || line[n] == '#' || line[n] == '[')
+        return;
+
+      size_t keyStart = n;
+      while (n < line.size() && isValidKeyChar(line[n]))
+        n += 1u;
+
+      if (n == keyStart)
+        return;
+
+      std::string key = line.substr(keyStart, n - keyStart);
+      n = skipWhitespace(line, n);
+      if (n >= line.size() || line[n] != '=')
+        return;
+
+      bool insideString = false;
+      n = skipWhitespace(line, n + 1u);
+      std::string value;
+
+      while (n < line.size()) {
+        if (!insideString && (isWhitespace(line[n]) || line[n] == '#'))
+          break;
+
+        if (line[n] == '"') {
+          insideString = !insideString;
+          n += 1u;
+        } else {
+          value += line[n++];
+        }
+      }
+
+      if (!key.empty())
+        config.setOption(key, value);
+    };
+
+    for (size_t i = 0u; i <= input.size(); i++) {
+      const bool atEnd = (i == input.size());
+      const char ch = atEnd ? '\0' : input[i];
+
+      if (!atEnd && ch == '"') {
+        inQuotes = !inQuotes;
+      } else if (atEnd || ch == '\n' || (!inQuotes && ch == ';')) {
+        parseEntry(start, i);
+        start = i + 1u;
+        if (ch == '\n')
+          inQuotes = false;
+      }
     }
 
     return config;

@@ -4,7 +4,7 @@
  * UserModeDriverName DLL) and its DXVK engine ("engine", amdgpu_wddm_dxvk.dll, DXVK fork branch
  * amdgpu-wddm/ddi-engine).
  *
- * Revision r14, ABI 1.9. This file in the DXVK fork is the only copy; the shell includes it from the DXVK
+ * Revision r15, ABI 1.10. This file in the DXVK fork is the only copy; the shell includes it from the DXVK
  * source checkout it builds against, like its other DXVK-facing headers.
  *
  * Versions. A minor version adds and never changes: an engine of minor n serves a shell built for any minor
@@ -44,6 +44,12 @@
  *        when Services->Size does not include both, so a shell before 1.8 sees no change.
  *   1.9  r14: IBc250DxvkDevice7 (GetBufferCreateInfo, CreateBufferFromVkBuffer): E5 for buffers, a buffer on a
  *        shell-owned VkBuffer, for shared buffers on runtime allocations (BD-373).
+ *   1.10 r15: BC250_DXVK_DEVICE_CREATE_INFO::ConfigOverrides: optional per-device DXVK configuration overrides
+ *        ("key = value" lines or semicolon-separated entries; NULL = none), parsed directly into the device's
+ *        dxvk::Config without reading or mutating the process-wide DXVK_CONFIG environment variable. The member
+ *        is at the end of BC250_DXVK_DEVICE_CREATE_INFO: the engine reads it only when info->Size includes it,
+ *        accepts the v1.0..1.9 size BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9, and refuses any smaller or
+ *        intermediate size with E_INVALIDARG.
  *
  * WDK-free by construction. DXVK's util_gdi.h declares private extern-C D3DKMT prototypes that collide with
  * the WDK's in one translation unit, so nothing here needs d3d10umddi.h or a DXVK header: windows.h, the SDK's
@@ -140,7 +146,7 @@
 #include <vulkan/vulkan.h>
 
 #define BC250_DXVK_ENGINE_ABI_MAJOR 1u
-#define BC250_DXVK_ENGINE_ABI_MINOR 9u
+#define BC250_DXVK_ENGINE_ABI_MINOR 10u
 #define BC250_DXVK_ENGINE_ABI_VERSION ((BC250_DXVK_ENGINE_ABI_MAJOR << 16) | BC250_DXVK_ENGINE_ABI_MINOR)
 
 /* The Vulkan objects the shell owns (E1). */
@@ -241,7 +247,24 @@ struct BC250_DXVK_DEVICE_CREATE_INFO {
     D3D_FEATURE_LEVEL FeatureLevel;                /* the level the runtime creates the device at */
     UINT32 Threading;                              /* BC250_DXVK_THREADING_INLINE */
     UINT32 Flags;                                  /* 0 */
+    /* 1.10: optional per-device DXVK configuration overrides (UTF-8 / ASCII "key = value" lines, or
+     * semicolon-separated entries; NULL = none). Applied directly into the device's dxvk::Config above the
+     * process configuration without reading or mutating DXVK_CONFIG. Read only when
+     * Size >= sizeof(BC250_DXVK_DEVICE_CREATE_INFO). */
+    const char *ConfigOverrides;
 };
+
+/* The size of BC250_DXVK_DEVICE_CREATE_INFO before 1.10 (ABI 1.0..1.9): the smallest info->Size an engine accepts. */
+#define BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_0 (offsetof(BC250_DXVK_DEVICE_CREATE_INFO, ConfigOverrides))
+#define BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9 BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_0
+
+#if defined(_WIN64)
+static_assert(BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9 == 48u, "ABI 1.9 BC250_DXVK_DEVICE_CREATE_INFO size on x64");
+static_assert(sizeof(BC250_DXVK_DEVICE_CREATE_INFO) == 56u, "ABI 1.10 BC250_DXVK_DEVICE_CREATE_INFO size on x64");
+#elif defined(_WIN32)
+static_assert(BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9 == 32u, "ABI 1.9 BC250_DXVK_DEVICE_CREATE_INFO size on x86");
+static_assert(sizeof(BC250_DXVK_DEVICE_CREATE_INFO) == 36u, "ABI 1.10 BC250_DXVK_DEVICE_CREATE_INFO size on x86");
+#endif
 
 struct BC250_DXVK_ADAPTER_INFO {
     UINT32 Size;

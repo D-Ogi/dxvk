@@ -29,8 +29,10 @@ namespace dxvk {
 
     wsi::init();
 
-    // amdgpu-wddm: the user configuration, then the machine profile file, then the built-in profiles.
-    m_config = Config::getProcessConfig(env::getExePath());
+    // amdgpu-wddm: per-device ABI 1.10 ConfigOverrides, then user configuration,
+    // the machine profile file, then the built-in profiles.
+    m_config = Config::parseOverrides(args.configOverrides);
+    m_config.merge(Config::getProcessConfig(env::getExePath()));
     m_config.logOptions();
 
     m_options = DxvkOptions(m_config);

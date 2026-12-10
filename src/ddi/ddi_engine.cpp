@@ -31,13 +31,16 @@ namespace dxvk::ddi {
     };
 
 
-    Rc<DxvkInstance> ImportInstance(const BC250_DXVK_VULKAN_INSTANCE* vk) {
+    Rc<DxvkInstance> ImportInstance(
+      const BC250_DXVK_VULKAN_INSTANCE* vk,
+      const char*                       configOverrides = nullptr) {
       DxvkInstanceImportInfo info = { };
-      info.loaderProc     = vk->GetInstanceProcAddr;
-      info.instance       = vk->Instance;
-      info.extensionCount = vk->ExtensionCount;
-      info.extensionNames = const_cast<const char**>(vk->ExtensionNames);
-      info.disableVrXr    = true;
+      info.loaderProc      = vk->GetInstanceProcAddr;
+      info.instance        = vk->Instance;
+      info.extensionCount  = vk->ExtensionCount;
+      info.extensionNames  = const_cast<const char**>(vk->ExtensionNames);
+      info.disableVrXr     = true;
+      info.configOverrides = configOverrides;
       return new DxvkInstance(info, 0);
     }
 
@@ -228,10 +231,20 @@ namespace dxvk::ddi {
 
       *result = nullptr;
 
-      if (!info || info->Size < sizeof(*info) || !IsValidInstance(info->Instance)
+      if (!info)
+        return E_INVALIDARG;
+
+      // ABI 1.10: accept exact v1.0..1.9 size or v1.10+ size; refuse smaller or intermediate sizes.
+      const bool validCreateInfoSize =
+        info->Size == BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9 ||
+        info->Size >= sizeof(*info);
+
+      if (!validCreateInfoSize || !IsValidInstance(info->Instance)
        || !info->Device || info->Device->Size < sizeof(*info->Device) || !info->Device->Device
        || !info->Services || info->Services->Size < BC250_DXVK_SHELL_SERVICES_SIZE_1_0)
         return E_INVALIDARG;
+
+      const char* configOverrides = info->Size >= sizeof(*info) ? info->ConfigOverrides : nullptr;
 
       // A shell before 1.7 passes the shorter structure: only the bytes it gave are read, the rest stays zero
       BC250_DXVK_SHELL_SERVICES services = { };
@@ -251,7 +264,7 @@ namespace dxvk::ddi {
         logSink = std::make_unique<ShellLogSink>(services);
 
       try {
-        Rc<DxvkInstance> instance = ImportInstance(info->Instance);
+        Rc<DxvkInstance> instance = ImportInstance(info->Instance, configOverrides);
         Rc<DxvkAdapter> adapter = FindAdapter(instance, info->Instance->PhysicalDevice);
 
         if (adapter == nullptr) {

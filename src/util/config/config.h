@@ -138,6 +138,17 @@ namespace dxvk {
     static Config getProcessConfig(const std::string& exePath);
 
     /**
+     * \brief Parses per-device configuration override text
+     *
+     * amdgpu-wddm (ABI 1.10): parses UTF-8 / ASCII "key = value" lines
+     * (separated by newlines or unquoted semicolons) into a Config without
+     * reading or mutating environment variables.
+     * \param [in] text Override text, or \c nullptr
+     * \returns Parsed configuration options
+     */
+    static Config parseOverrides(const char* text);
+
+    /**
      * \brief Parses the text of a profile file
      *
      * Checks the whole text first. On an error, nothing is

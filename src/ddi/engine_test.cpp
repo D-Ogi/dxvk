@@ -7157,6 +7157,185 @@ int main(int argc, char** argv) {
     DeleteCriticalSection(&warm.queueLock);
   }
 
+  // ---- ABI 1.10: BC250_DXVK_DEVICE_CREATE_INFO StructSize validation and per-device ConfigOverrides ----
+  {
+    Check(funcs.AbiVersion == BC250_DXVK_ENGINE_ABI_VERSION,
+      "ABI 1.10: Bc250DxvkEngineGetFuncs reports ABI 1.10");
+
+    // (d) Invalid StructSize (smaller than v1.9, between v1.9 and v1.10) and unknown Flags are refused cleanly.
+    const UINT32 badSizes[] = {
+      0u,
+      UINT32(BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9 - 1u),
+      UINT32(BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9 + 1u),
+      UINT32(sizeof(BC250_DXVK_DEVICE_CREATE_INFO) - 1u),
+    };
+    bool badSizesRefused = true;
+    for (UINT32 badSize : badSizes) {
+      BC250_DXVK_DEVICE_CREATE_INFO badInfo = createInfo;
+      badInfo.Size = badSize;
+      IBc250DxvkDevice* badDev = reinterpret_cast<IBc250DxvkDevice*>(uintptr_t(0x1u));
+      if (funcs.CreateDevice(&badInfo, &badDev) != E_INVALIDARG || badDev != nullptr)
+        badSizesRefused = false;
+    }
+    Check(badSizesRefused,
+      "ABI 1.10: CreateDevice refuses StructSize smaller than v1.9 or between v1.9 and v1.10");
+
+    {
+      BC250_DXVK_DEVICE_CREATE_INFO badFlagsInfo = createInfo;
+      badFlagsInfo.Flags = 1u;
+      IBc250DxvkDevice* badDev = reinterpret_cast<IBc250DxvkDevice*>(uintptr_t(0x1u));
+      Check(funcs.CreateDevice(&badFlagsInfo, &badDev) == E_INVALIDARG && badDev == nullptr,
+        "ABI 1.10: CreateDevice refuses unknown Flags");
+    }
+
+    // (a) ABI 1.9 StructSize caller succeeds cleanly without reading ConfigOverrides past v1.9 end.
+    {
+      Shell v19Shell;
+      InitializeCriticalSection(&v19Shell.queueLock);
+      v19Shell.mainThread = GetCurrentThreadId();
+      BC250_DXVK_SHELL_SERVICES v19Services = services;
+      v19Services.Shell = &v19Shell;
+
+      BC250_DXVK_DEVICE_CREATE_INFO v19Info = createInfo;
+      v19Info.Size = UINT32(BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9);
+      v19Info.Services = &v19Services;
+      v19Info.ConfigOverrides = reinterpret_cast<const char*>(uintptr_t(0xdeadbeef));
+
+      IBc250DxvkDevice* dev19 = nullptr;
+      if (CheckHr(funcs.CreateDevice(&v19Info, &dev19), "ABI 1.10: ABI 1.9 StructSize caller CreateDevice")) {
+        Check(dev19->Release() == 0u, "ABI 1.10: ABI 1.9 StructSize caller final Release");
+      }
+      Check(EngineThreadsSince(threadsBefore).empty(),
+        "ABI 1.10: no thread outlives ABI 1.9 StructSize device");
+      DeleteCriticalSection(&v19Shell.queueLock);
+    }
+
+    // (c) ABI 1.10 caller with ConfigOverrides = NULL succeeds cleanly.
+    {
+      Shell nullOvShell;
+      InitializeCriticalSection(&nullOvShell.queueLock);
+      nullOvShell.mainThread = GetCurrentThreadId();
+      BC250_DXVK_SHELL_SERVICES nullOvServices = services;
+      nullOvServices.Shell = &nullOvShell;
+
+      BC250_DXVK_DEVICE_CREATE_INFO nullOvInfo = createInfo;
+      nullOvInfo.Size = UINT32(sizeof(nullOvInfo));
+      nullOvInfo.Services = &nullOvServices;
+      nullOvInfo.ConfigOverrides = nullptr;
+
+      IBc250DxvkDevice* devNullOv = nullptr;
+      if (CheckHr(funcs.CreateDevice(&nullOvInfo, &devNullOv), "ABI 1.10: ConfigOverrides = NULL CreateDevice")) {
+        Check(devNullOv->Release() == 0u, "ABI 1.10: ConfigOverrides = NULL final Release");
+      }
+      Check(EngineThreadsSince(threadsBefore).empty(),
+        "ABI 1.10: no thread outlives ConfigOverrides = NULL device");
+      DeleteCriticalSection(&nullOvShell.queueLock);
+    }
+
+    // (b) ABI 1.10 caller with ConfigOverrides = "dxvk.numCompilerThreads = 1" applies numCompilerThreads = 1
+    // in DxvkDevice / DxvkPipelineWorkers without mutating getenv("DXVK_CONFIG").
+    {
+      const char* envBeforeRaw = std::getenv("DXVK_CONFIG");
+      const bool hadEnvBefore = envBeforeRaw != nullptr;
+      const std::string envBeforeVal = hadEnvBefore ? std::string(envBeforeRaw) : std::string();
+
+      Shell ovShell;
+      InitializeCriticalSection(&ovShell.queueLock);
+      ovShell.mainThread = GetCurrentThreadId();
+      BC250_DXVK_SHELL_SERVICES ovServices = services;
+      ovServices.Shell = &ovShell;
+
+      BC250_DXVK_DEVICE_CREATE_INFO ovInfo = createInfo;
+      ovInfo.Size = UINT32(sizeof(ovInfo));
+      ovInfo.Services = &ovServices;
+      ovInfo.ConfigOverrides = "dxvk.numCompilerThreads = 1";
+
+      IBc250DxvkDevice* devOv = nullptr;
+      if (CheckHr(funcs.CreateDevice(&ovInfo, &devOv),
+          "ABI 1.10: ConfigOverrides = \"dxvk.numCompilerThreads = 1\" CreateDevice")) {
+        Microsoft::WRL::ComPtr<ID3D11Device> d3dOv;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctxOv;
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> ovVs;
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> ovPs;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> ovRt;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> ovRtv;
+        Microsoft::WRL::ComPtr<ID3DBlob> ovVsB, ovPsB, ovErrB;
+
+        static const char* const kAbi110Hlsl = R"(
+          float4 vs_abi110(uint id : SV_VertexID) : SV_Position {
+            float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+            return float4(p, 0.25, 1.0);
+          }
+          float4 ps_abi110() : SV_Target0 {
+            return float4(0.110, 0.220, 0.330, 1.0);
+          }
+        )";
+
+        D3D11_TEXTURE2D_DESC ovRtDesc = { };
+        ovRtDesc.Width = 16u; ovRtDesc.Height = 16u; ovRtDesc.MipLevels = 1u; ovRtDesc.ArraySize = 1u;
+        ovRtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; ovRtDesc.SampleDesc.Count = 1u;
+        ovRtDesc.Usage = D3D11_USAGE_DEFAULT; ovRtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+        bool ready = SUCCEEDED(devOv->GetD3D11Device(IID_PPV_ARGS(&d3dOv)))
+                  && SUCCEEDED(devOv->GetImmediateContext(IID_PPV_ARGS(&ctxOv)))
+                  && SUCCEEDED(D3DCompile(kAbi110Hlsl, std::strlen(kAbi110Hlsl), "vs_abi110", nullptr, nullptr,
+                       "vs_abi110", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ovVsB, &ovErrB))
+                  && SUCCEEDED(D3DCompile(kAbi110Hlsl, std::strlen(kAbi110Hlsl), "ps_abi110", nullptr, nullptr,
+                       "ps_abi110", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ovPsB, &ovErrB))
+                  && SUCCEEDED(d3dOv->CreateVertexShader(ovVsB->GetBufferPointer(), ovVsB->GetBufferSize(), nullptr, &ovVs))
+                  && SUCCEEDED(d3dOv->CreatePixelShader(ovPsB->GetBufferPointer(), ovPsB->GetBufferSize(), nullptr, &ovPs))
+                  && SUCCEEDED(d3dOv->CreateTexture2D(&ovRtDesc, nullptr, &ovRt))
+                  && SUCCEEDED(d3dOv->CreateRenderTargetView(ovRt.Get(), nullptr, &ovRtv));
+        Check(ready, "ABI 1.10: ConfigOverrides device creates shaders and render target");
+
+        if (ready) {
+          const D3D11_VIEWPORT vp16 = { 0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f };
+          ctxOv->IASetInputLayout(nullptr);
+          ctxOv->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+          ctxOv->VSSetShader(ovVs.Get(), nullptr, 0u);
+          ctxOv->PSSetShader(ovPs.Get(), nullptr, 0u);
+          ctxOv->RSSetViewports(1u, &vp16);
+          ctxOv->OMSetRenderTargets(1u, ovRtv.GetAddressOf(), nullptr);
+          ctxOv->Draw(3u, 0u);
+          ctxOv->Flush();
+          ctxOv->OMSetRenderTargets(0u, nullptr, nullptr);
+        }
+
+        ovRtv.Reset();
+        ovRt.Reset();
+        ovPs.Reset();
+        ovVs.Reset();
+        ctxOv.Reset();
+        d3dOv.Reset();
+        Check(devOv->Release() == 0u, "ABI 1.10: ConfigOverrides device final Release");
+      }
+
+      const char* envAfterRaw = std::getenv("DXVK_CONFIG");
+      const bool envUnchanged = ((envAfterRaw != nullptr) == hadEnvBefore)
+        && (!hadEnvBefore || envBeforeVal == envAfterRaw);
+      Check(envUnchanged, "ABI 1.10: ConfigOverrides does not mutate getenv(\"DXVK_CONFIG\")");
+
+      const char* levelEnv = std::getenv("DXVK_LOG_LEVEL");
+      const bool infoLogsOn = !levelEnv || !*levelEnv || std::string(levelEnv) == "info"
+        || std::string(levelEnv) == "debug" || std::string(levelEnv) == "trace";
+      if (infoLogsOn) {
+        Check(HasLine(ovShell.lines, "dxvk.numCompilerThreads = 1"),
+          "ABI 1.10: effective config logs dxvk.numCompilerThreads = 1");
+      }
+      if (!TranslationOnWorkersOff()) {
+        if (infoLogsOn) {
+          Check(HasLine(ovShell.lines, "DXVK: Using 1 compiler threads"),
+            "ABI 1.10: DxvkPipelineWorkers starts exactly 1 compiler thread");
+        }
+        Check(ovShell.scopeEnters.load() == 1u && ovShell.scopeLeaves.load() == 1u && ovShell.scopeUnpaired.load() == 0u,
+          "ABI 1.10: WorkerScope observes exactly 1 compiler worker thread enter and leave");
+      }
+      Check(EngineThreadsSince(threadsBefore).empty(),
+        "ABI 1.10: no thread outlives ConfigOverrides device");
+      DeleteCriticalSection(&ovShell.queueLock);
+    }
+  }
+
   // ---- BD-452: BC-250 TIR contract device (verifies 0x7fbc2503 chaining & guards, stripped before NVIDIA/VVL) ----
   {
     g_tirQueryCalls = 0u;
