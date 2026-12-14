@@ -316,6 +316,20 @@ namespace dxvk {
   }
   
   
+  bool D3D11CommonTexture::NeedsDirtyRegionTracking() const {
+    // When hosted behind the Windows D3D11 runtime (DDI engine), the runtime
+    // implements WriteToSubresource/ReadFromSubresource directly against the
+    // mapped staging buffer pointer rather than calling DXVK's methods, so
+    // dirty-region tracking would miss CPU writes and skip the Unmap upload.
+    if (m_device->GetDXVKDevice()->isKmtDisabled())
+      return false;
+
+    return m_mapMode            == D3D11_COMMON_TEXTURE_MAP_MODE_BUFFER
+        && m_desc.Usage         == D3D11_USAGE_DEFAULT
+        && m_desc.TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED;
+  }
+
+
   VkDeviceSize D3D11CommonTexture::ComputeMappedOffset(UINT Subresource, UINT Plane, VkOffset3D Offset) const {
     auto packedFormatInfo = lookupFormatInfo(m_packedFormat);
 
@@ -522,10 +536,11 @@ namespace dxvk {
     if (pDesc->MipLevels == 0 || pDesc->MipLevels > maxMipLevelCount)
       pDesc->MipLevels = maxMipLevelCount;
     
-    // Row-major is only supported for textures with one single
-    // subresource and one sample and cannot have bind flags.
+    // Row-major is supported for single-mip, single-sample, non-depth-stencil
+    // textures; D3D11.3 allows shader, render-target and UAV bind flags.
     if (pDesc->TextureLayout == D3D11_TEXTURE_LAYOUT_ROW_MAJOR
-     && (pDesc->MipLevels != 1 || pDesc->SampleDesc.Count != 1 || pDesc->BindFlags))
+     && (pDesc->MipLevels != 1 || pDesc->SampleDesc.Count != 1
+      || (pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL)))
       return E_INVALIDARG;
 
     // Standard swizzle is unsupported
@@ -1777,6 +1792,7 @@ namespace dxvk {
     pDesc->BindFlags      = m_texture.Desc()->BindFlags;
     pDesc->CPUAccessFlags = m_texture.Desc()->CPUAccessFlags;
     pDesc->MiscFlags      = m_texture.Desc()->MiscFlags;
+    pDesc->TextureLayout  = m_texture.Desc()->TextureLayout;
   }
   
   

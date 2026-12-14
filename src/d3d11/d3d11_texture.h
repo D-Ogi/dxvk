@@ -459,12 +459,7 @@ namespace dxvk {
      * the image is mapped. Otherwise, the entire image is dirty.
      * \returns \c true if dirty regions must be tracked
      */
-    bool NeedsDirtyRegionTracking() const {
-      // Only set this for images where Map can't return a pointer
-      return m_mapMode            == D3D11_COMMON_TEXTURE_MAP_MODE_BUFFER
-          && m_desc.Usage         == D3D11_USAGE_DEFAULT
-          && m_desc.TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED;
-    }
+    bool NeedsDirtyRegionTracking() const;
 
     /**
      * \brief Computes pixel offset into mapped buffer

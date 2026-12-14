@@ -121,6 +121,15 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether the device runs hosted without D3DKMT
+     *
+     * \returns \c true when hosted inside a WDDM user-mode driver
+     */
+    bool isKmtDisabled() const {
+      return m_hostOptions.disableKmt;
+    }
+
+    /**
      * \brief Enters or leaves the host scope of a pipeline worker
      *
      * Called on the worker thread itself, see

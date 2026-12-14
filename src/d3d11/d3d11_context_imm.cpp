@@ -489,8 +489,12 @@ namespace dxvk {
     }
 
     if (likely(pMappedResource != nullptr)) {
-      // Resources with an unknown memory layout cannot return a pointer
-      if (pResource->Desc()->Usage         == D3D11_USAGE_DEFAULT
+      // Resources with an unknown memory layout cannot return a pointer at the
+      // standalone D3D11 API boundary. When hosted inside the WDDM 2.0 DDI
+      // engine, the Windows D3D11 runtime enforces the API rule itself and maps
+      // the linear staging buffer to implement WriteToSubresource/ReadFromSubresource.
+      if (!m_parent->GetDXVKDevice()->isKmtDisabled()
+       && pResource->Desc()->Usage         == D3D11_USAGE_DEFAULT
        && pResource->Desc()->TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED)
         return E_INVALIDARG;
     } else {
