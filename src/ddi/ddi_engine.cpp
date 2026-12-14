@@ -308,6 +308,7 @@ namespace dxvk::ddi {
 #endif
         deviceInfo.hostOptions.inlineExecution          = !workerThreads;
         deviceInfo.hostOptions.disableKmt               = true;
+        deviceInfo.hostOptions.ddiHosted                = true;
         deviceInfo.hostOptions.disableShaderCache       = !cachePolicy.enable;
         deviceInfo.hostOptions.shaderCacheDirectory     = std::move(cachePolicy.directory);
         deviceInfo.hostOptions.shaderCacheAccessAllowed = ShaderCacheAccessAllowed;

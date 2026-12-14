@@ -14,7 +14,7 @@ namespace dxvk {
     const DxvkQueueCallback&        queueCallback,
     const DxvkDeviceHostOptions&    hostOptions)
   : m_options           (instance->options()),
-    m_hostOptions       {hostOptions.inlineExecution, hostOptions.disableKmt,
+    m_hostOptions       {hostOptions.inlineExecution, hostOptions.disableKmt, hostOptions.ddiHosted,
                          hostOptions.disableShaderCache, { }, hostOptions.shaderCacheAccessAllowed,
                          hostOptions.workerScope},
     m_instance          (instance),

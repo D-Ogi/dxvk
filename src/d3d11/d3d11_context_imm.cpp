@@ -493,7 +493,7 @@ namespace dxvk {
       // standalone D3D11 API boundary. When hosted inside the WDDM 2.0 DDI
       // engine, the Windows D3D11 runtime enforces the API rule itself and maps
       // the linear staging buffer to implement WriteToSubresource/ReadFromSubresource.
-      if (!m_parent->GetDXVKDevice()->isKmtDisabled()
+      if (!m_parent->GetDXVKDevice()->isDdiHosted()
        && pResource->Desc()->Usage         == D3D11_USAGE_DEFAULT
        && pResource->Desc()->TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED)
         return E_INVALIDARG;

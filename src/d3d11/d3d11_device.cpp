@@ -310,6 +310,8 @@ namespace dxvk {
           ID3D11Texture3D1**      ppTexture3D) {
     if (pDesc->Format == DXGI_FORMAT_YUY2)
       return E_INVALIDARG;
+    if (pDesc->TextureLayout == D3D11_TEXTURE_LAYOUT_ROW_MAJOR)
+      return E_INVALIDARG;
     D3D11_COMMON_TEXTURE_DESC desc;
     desc.Width          = pDesc->Width;
     desc.Height         = pDesc->Height;

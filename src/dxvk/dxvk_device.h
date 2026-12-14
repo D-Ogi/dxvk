@@ -121,12 +121,12 @@ namespace dxvk {
     }
 
     /**
-     * \brief Checks whether the device runs hosted without D3DKMT
+     * \brief Checks whether the device runs hosted inside a WDDM DDI shell
      *
      * \returns \c true when hosted inside a WDDM user-mode driver
      */
-    bool isKmtDisabled() const {
-      return m_hostOptions.disableKmt;
+    bool isDdiHosted() const {
+      return m_hostOptions.ddiHosted;
     }
 
     /**

@@ -321,7 +321,7 @@ namespace dxvk {
     // implements WriteToSubresource/ReadFromSubresource directly against the
     // mapped staging buffer pointer rather than calling DXVK's methods, so
     // dirty-region tracking would miss CPU writes and skip the Unmap upload.
-    if (m_device->GetDXVKDevice()->isKmtDisabled())
+    if (m_device->GetDXVKDevice()->isDdiHosted())
       return false;
 
     return m_mapMode            == D3D11_COMMON_TEXTURE_MAP_MODE_BUFFER
@@ -536,12 +536,45 @@ namespace dxvk {
     if (pDesc->MipLevels == 0 || pDesc->MipLevels > maxMipLevelCount)
       pDesc->MipLevels = maxMipLevelCount;
     
-    // Row-major is supported for single-mip, single-sample, non-depth-stencil
-    // textures; D3D11.3 allows shader, render-target and UAV bind flags.
-    if (pDesc->TextureLayout == D3D11_TEXTURE_LAYOUT_ROW_MAJOR
-     && (pDesc->MipLevels != 1 || pDesc->SampleDesc.Count != 1
-      || (pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL)))
+    // Validate TextureLayout enum and D3D11.3 usage / row-major contract.
+    if (pDesc->TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED
+     && pDesc->TextureLayout != D3D11_TEXTURE_LAYOUT_ROW_MAJOR
+     && pDesc->TextureLayout != D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE)
       return E_INVALIDARG;
+
+    if (pDesc->TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED
+     && pDesc->Usage != D3D11_USAGE_DEFAULT)
+      return E_INVALIDARG;
+
+    // Row-major is supported for single-subresource, single-sample, non-tiled,
+    // non-depth-stencil 2D DEFAULT textures; D3D11.3 allows shader, render-target
+    // and UAV bind flags.
+    if (pDesc->TextureLayout == D3D11_TEXTURE_LAYOUT_ROW_MAJOR) {
+      bool isDepthStencilFormat = false;
+      switch (pDesc->Format) {
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+          isDepthStencilFormat = true;
+          break;
+        default:
+          break;
+      }
+
+      if (pDesc->MipLevels != 1 || pDesc->ArraySize != 1 || pDesc->Depth != 1
+       || pDesc->SampleDesc.Count != 1
+       || (pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL)
+       || (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED)
+       || isDepthStencilFormat)
+        return E_INVALIDARG;
+    }
 
     // Standard swizzle is unsupported
     if (pDesc->TextureLayout == D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE)

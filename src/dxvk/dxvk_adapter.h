@@ -106,6 +106,8 @@ namespace dxvk {
     bool inlineExecution = false;
     /// Do not create a D3DKMT device for this Vulkan device.
     bool disableKmt = false;
+    /// Running as the D3D11 engine behind a WDDM user-mode display driver shell.
+    bool ddiHosted = false;
     /// Do not use the on-disk shader cache.
     bool disableShaderCache = false;
     /// Authenticated per-user directory selected by the host, or empty for the ordinary DXVK default.
