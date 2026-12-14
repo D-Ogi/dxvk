@@ -3815,7 +3815,30 @@ int main(int argc, char** argv) {
   stagingLike.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   VkImageCreateInfo rejected = { };
   Check(engine->GetImageCreateInfo(&stagingLike, &rejected) == E_INVALIDARG,
-    "GetImageCreateInfo rejects a CPU-accessible texture");
+    "GetImageCreateInfo rejects a STAGING CPU-accessible texture");
+
+  // Shared DEFAULT + CPUAccessFlags (UNDEFINED and ROW_MAJOR) is importable via MAP_MODE_BUFFER;
+  // IMMUTABLE + CPUAccessFlags and unknown CPUAccessFlags bits stay rejected.
+  {
+    D3D11_TEXTURE2D_DESC1 cpuDefault = rtDesc;
+    cpuDefault.Format         = DXGI_FORMAT_R8G8B8A8_UNORM;
+    cpuDefault.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+    cpuDefault.TextureLayout  = D3D11_TEXTURE_LAYOUT_ROW_MAJOR;
+    VkImageCreateInfo cpuInfo = { };
+    CheckHr(engine->GetImageCreateInfo(&cpuDefault, &cpuInfo),
+      "GetImageCreateInfo admits DEFAULT + CPUAccessFlags + ROW_MAJOR");
+
+    D3D11_TEXTURE2D_DESC1 badCpu = cpuDefault;
+    badCpu.CPUAccessFlags |= 0x40000u;
+    Check(engine->GetImageCreateInfo(&badCpu, &rejected) == E_INVALIDARG,
+      "GetImageCreateInfo rejects unknown CPUAccessFlags bits");
+
+    D3D11_TEXTURE2D_DESC1 immCpu = cpuDefault;
+    immCpu.Usage          = D3D11_USAGE_IMMUTABLE;
+    immCpu.TextureLayout  = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+    Check(engine->GetImageCreateInfo(&immCpu, &rejected) == E_INVALIDARG,
+      "GetImageCreateInfo rejects IMMUTABLE + CPUAccessFlags");
+  }
 
   // The public resource keeps its logical width. The shell must allocate the
   // same packed-pair image that the engine later wraps, not twice its bytes.

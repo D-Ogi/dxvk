@@ -342,12 +342,22 @@ namespace dxvk::ddi {
                                    | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 
 
-  // A wrapped image needs D3D11_COMMON_TEXTURE_MAP_MODE_NONE: every other map mode wants engine-owned memory
-  // (staging buffers or a host-mapped image), and tiled resources want sparse binding.
+  // A wrapped image uses imported DEVICE_LOCAL memory. DEFAULT textures with valid CPUAccessFlags
+  // use D3D11_COMMON_TEXTURE_MAP_MODE_BUFFER (staging buffer paired with the imported VkImage);
+  // IMMUTABLE textures cannot be CPU-accessible, and tiled resources want sparse binding.
   static bool IsImportable(const D3D11_TEXTURE2D_DESC1* pDesc) {
-    return (pDesc->Usage == D3D11_USAGE_DEFAULT || pDesc->Usage == D3D11_USAGE_IMMUTABLE)
-        && !pDesc->CPUAccessFlags
-        && !(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED);
+    constexpr UINT ValidCpuAccessFlags = D3D11_CPU_ACCESS_WRITE | D3D11_CPU_ACCESS_READ;
+
+    if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED)
+      return false;
+
+    if (pDesc->Usage == D3D11_USAGE_DEFAULT)
+      return !(pDesc->CPUAccessFlags & ~ValidCpuAccessFlags);
+
+    if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
+      return !pDesc->CPUAccessFlags;
+
+    return false;
   }
 
 
