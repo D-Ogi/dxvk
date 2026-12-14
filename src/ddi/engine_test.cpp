@@ -5573,6 +5573,34 @@ int main(int argc, char** argv) {
         }
 
         CheckHr(engine->WaitForResourceIdle(linTex.Get()), "WaitForResourceIdle (LINEAR image)");
+
+        // DEFAULT + CPUAccessFlags + ROW_MAJOR wrapped over a LINEAR VkImage via MAP_MODE_BUFFER:
+        // verify CreateTexture2DFromImage2 + Map(WRITE)/Unmap + Map(READ)/Unmap round-trip.
+        {
+          D3D11_TEXTURE2D_DESC1 cpuLinDesc = rtDesc;
+          cpuLinDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+          cpuLinDesc.TextureLayout  = D3D11_TEXTURE_LAYOUT_ROW_MAJOR;
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> cpuLinTex;
+          if (CheckHr(engine2->CreateTexture2DFromImage2(&cpuLinDesc, &linInfo, linImage, &cpuLinTex),
+              "CreateTexture2DFromImage2 (LINEAR DEFAULT + CPUAccessFlags + ROW_MAJOR)")) {
+            D3D11_MAPPED_SUBRESOURCE mapped = { };
+            if (CheckHr(ctx->Map(cpuLinTex.Get(), 0u, D3D11_MAP_WRITE, 0u, &mapped),
+                "Map WRITE on wrapped DEFAULT + CPUAccessFlags + ROW_MAJOR texture")) {
+              uint8_t* p = static_cast<uint8_t*>(mapped.pData);
+              p[0] = 0x12u; p[1] = 0x34u; p[2] = 0x56u; p[3] = 0x78u;
+              ctx->Unmap(cpuLinTex.Get(), 0u);
+            }
+            mapped = { };
+            if (CheckHr(ctx->Map(cpuLinTex.Get(), 0u, D3D11_MAP_READ, 0u, &mapped),
+                "Map READ on wrapped DEFAULT + CPUAccessFlags + ROW_MAJOR texture")) {
+              const uint8_t* p = static_cast<const uint8_t*>(mapped.pData);
+              Check(p[0] == 0x12u && p[1] == 0x34u && p[2] == 0x56u && p[3] == 0x78u,
+                "wrapped DEFAULT + CPUAccessFlags + ROW_MAJOR preserves CPU Map/Unmap bytes");
+              ctx->Unmap(cpuLinTex.Get(), 0u);
+            }
+            CheckHr(engine->WaitForResourceIdle(cpuLinTex.Get()), "WaitForResourceIdle (LINEAR CPU-accessible image)");
+          }
+        }
       }
     }
   }
