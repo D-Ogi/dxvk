@@ -14,6 +14,19 @@
 namespace dxvk {
 
   /**
+   * \brief Pending deferred resource operation kinds
+   *
+   * Bitmask published atomically by \ref DxvkContext so callers waiting for
+   * resource idle can skip CS round-trips when no deferred work is queued.
+   */
+  enum class DxvkPendingResourceOp : uint32_t {
+    DeferredClear    = (1u << 0),
+    RenderPass       = (1u << 1),
+    ShadowBuffer     = (1u << 2),
+    NonDefaultLayout = (1u << 3),
+  };
+
+  /**
    * \brief DXVK context
    * 
    * Tracks pipeline state and records command lists.
@@ -829,6 +842,28 @@ namespace dxvk {
             VkImageLayout             layout);
 
     /**
+     * \brief Flushes deferred operations targeting a resource
+     *
+     * Materializes any deferred clears, discards, or resolves targeting
+     * the given resource, ending an active render pass if needed, and
+     * restores shared or linear images to their default layout so that
+     * subsequent GPU synchronization observes all pending work.
+     * \param [in] resource Resource to settle
+     */
+    void flushDeferredResourceOps(
+      const Rc<DxvkPagedResource>&    resource);
+
+    /**
+     * \brief Queries pending deferred resource operation mask
+     *
+     * Safe to read from any thread after synchronizing the CS thread.
+     * \returns Bitmask of \ref DxvkPendingResourceOp values
+     */
+    uint32_t pendingResourceOps() const {
+      return m_pendingResourceOps.load(std::memory_order_acquire);
+    }
+
+    /**
      * \brief Rotates the storage of images
      *
      * Image i takes the storage of image i + 1, the last one
@@ -1414,6 +1449,8 @@ namespace dxvk {
 
     DxvkImplicitResolveTracker  m_implicitResolves;
 
+    std::atomic<uint32_t>       m_pendingResourceOps = { 0u };
+
     void blitImageFb(
             Rc<DxvkImageView>     dstView,
       const VkOffset3D*           dstOffsets,
@@ -1763,6 +1800,8 @@ namespace dxvk {
     bool flushDeferredClear(
       const DxvkImage&              image,
       const VkImageSubresourceRange& subresources);
+
+    void updatePendingResourceOps();
 
     DxvkDeferredClear* findDeferredClear(
       const DxvkImage&              image,

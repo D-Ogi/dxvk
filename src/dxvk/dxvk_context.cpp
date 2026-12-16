@@ -1270,6 +1270,72 @@ namespace dxvk {
   }
 
 
+  void DxvkContext::flushDeferredResourceOps(
+    const Rc<DxvkPagedResource>&    resource) {
+    if (!resource)
+      return;
+
+    if (auto* image = dynamic_cast<DxvkImage*>(resource.ptr())) {
+      VkImageSubresourceRange allSubresources = image->getAvailableSubresources();
+
+      bool hasDeferredClear = findOverlappingDeferredClear(*image, allSubresources) != nullptr;
+      bool needsLayoutRestore = (image->info().shared || image->info().tiling == VK_IMAGE_TILING_LINEAR)
+        && std::find(m_nonDefaultLayoutImages.begin(), m_nonDefaultLayoutImages.end(), image) != m_nonDefaultLayoutImages.end();
+      bool inActivePass = m_flags.test(DxvkContextFlag::GpRenderPassActive)
+        && (isBoundAsRenderTarget(*image, allSubresources)
+         || findOverlappingDeferredResolve(*image, allSubresources) != nullptr);
+
+      if (m_flags.test(DxvkContextFlag::GpRenderPassActive)
+       && (inActivePass || hasDeferredClear || needsLayoutRestore))
+        endCurrentPass(true);
+
+      if (hasDeferredClear && flushDeferredClear(*image, allSubresources))
+        flushBarriers();
+
+      if (image->info().shared || image->info().tiling == VK_IMAGE_TILING_LINEAR) {
+        restoreImageLayouts([image] (DxvkImage& candidate) {
+          return &candidate == image;
+        }, false);
+      }
+    } else if (auto* buffer = dynamic_cast<DxvkBuffer*>(resource.ptr())) {
+      if (m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
+        for (uint32_t i = 0u; i < m_state.om.framebufferInfo.numAttachments(); i++) {
+          const auto& attachment = m_state.om.framebufferInfo.getAttachment(i);
+
+          if (attachment.shadow && attachment.shadow->buffer() == buffer) {
+            endCurrentPass(true);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+
+  void DxvkContext::updatePendingResourceOps() {
+    uint32_t mask = 0u;
+
+    if (!m_deferredClears.empty())
+      mask |= uint32_t(DxvkPendingResourceOp::DeferredClear);
+
+    if (m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
+      mask |= uint32_t(DxvkPendingResourceOp::RenderPass);
+
+      for (uint32_t i = 0u; i < m_state.om.framebufferInfo.numAttachments(); i++) {
+        if (m_state.om.framebufferInfo.getAttachment(i).shadow) {
+          mask |= uint32_t(DxvkPendingResourceOp::ShadowBuffer);
+          break;
+        }
+      }
+    }
+
+    if (!m_nonDefaultLayoutImages.empty())
+      mask |= uint32_t(DxvkPendingResourceOp::NonDefaultLayout);
+
+    m_pendingResourceOps.store(mask, std::memory_order_release);
+  }
+
+
   void DxvkContext::rotateImageStorage(
     const Rc<DxvkImage>*            images,
           size_t                    count) {
@@ -1596,6 +1662,7 @@ namespace dxvk {
           flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
         } else {
           m_nonDefaultLayoutImages.emplace_back(images[i]);
+          updatePendingResourceOps();
         }
       }
 
@@ -1791,6 +1858,7 @@ namespace dxvk {
       } else {
         // Track non-default layout as necessary
         m_nonDefaultLayoutImages.emplace_back(image);
+        updatePendingResourceOps();
       }
     }
 
@@ -2576,6 +2644,7 @@ namespace dxvk {
     }
 
     m_deferredClears.push_back({ imageView, 0, clearAspects, clearValue });
+    updatePendingResourceOps();
   }
 
 
@@ -2595,6 +2664,7 @@ namespace dxvk {
     }
 
     m_deferredClears.push_back({ imageView, discardAspects });
+    updatePendingResourceOps();
   }
 
 
@@ -2675,6 +2745,7 @@ namespace dxvk {
     }
 
     m_deferredClears.clear();
+    updatePendingResourceOps();
   }
 
 
@@ -2697,6 +2768,7 @@ namespace dxvk {
     }
 
     m_deferredClears.clear();
+    updatePendingResourceOps();
 
     if (!clearBatch.empty())
       performClears(clearBatch);
@@ -6529,6 +6601,8 @@ namespace dxvk {
       // Begin occlusion queries
       m_queryManager.beginQueries(m_cmd, VK_QUERY_TYPE_OCCLUSION);
       m_queryManager.beginQueries(m_cmd, VK_QUERY_TYPE_PIPELINE_STATISTICS);
+
+      updatePendingResourceOps();
     }
   }
   
@@ -6584,6 +6658,7 @@ namespace dxvk {
         popDebugRegion(util::DxvkDebugLabelType::InternalRenderPass);
 
       releaseShadowAttachments();
+      updatePendingResourceOps();
     } else if (!suspend) {
       // We may be ending a previously suspended render pass
       m_flags.clr(DxvkContextFlag::GpRenderPassSuspended);
@@ -8054,14 +8129,17 @@ namespace dxvk {
 
     if (dstIndex < srcIndex) {
       m_deferredClears.resize(dstIndex);
+      updatePendingResourceOps();
 
       // Need to call this *after* removing the clear from the
       // list since this will try to run clears out-of-order.
-      performClears(clearBatch);
-      return true;
-    } else {
-      return false;
+      if (!clearBatch.empty()) {
+        performClears(clearBatch);
+        return true;
+      }
     }
+
+    return false;
   }
 
 
@@ -8083,7 +8161,7 @@ namespace dxvk {
     const VkImageSubresourceRange& subresources) {
     for (auto& entry : m_deferredClears) {
       if ((entry.imageView->image() == &image)
-       && ((entry.clearAspects | entry.discardAspects) | subresources.aspectMask)
+       && ((entry.clearAspects | entry.discardAspects) & subresources.aspectMask)
        && (vk::checkSubresourceRangeOverlap(entry.imageView->imageSubresources(), subresources)))
         return &entry;
     }
@@ -9656,6 +9734,8 @@ namespace dxvk {
       DxvkContextFlag::GpIndependentSets,
       DxvkContextFlag::CpComputePassActive);
 
+    updatePendingResourceOps();
+
     m_flags.set(
       DxvkContextFlag::GpDirtyRenderTargets,
       DxvkContextFlag::GpDirtyPipeline,
@@ -9866,6 +9946,7 @@ namespace dxvk {
     }
 
     m_nonDefaultLayoutImages.emplace_back(&image);
+    updatePendingResourceOps();
   }
 
 
@@ -9988,6 +10069,7 @@ namespace dxvk {
 
     if (dst < src) {
       m_nonDefaultLayoutImages.resize(dst);
+      updatePendingResourceOps();
 
       flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
     }

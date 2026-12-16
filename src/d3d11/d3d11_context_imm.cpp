@@ -1087,12 +1087,46 @@ namespace dxvk {
     DxvkAccess access = MapType == D3D11_MAP_READ
       ? DxvkAccess::Write
       : DxvkAccess::Read;
-    
-    // Wait for any CS chunk using the resource to execute, since
-    // otherwise we cannot accurately determine if the resource is
-    // actually being used by the GPU right now.
-    if (!Resource.isInUse(access)) {
+
+    bool isImage = dynamic_cast<const DxvkImage*>(&Resource) != nullptr;
+    uint32_t relevantOps = isImage
+      ? (uint32_t(DxvkPendingResourceOp::DeferredClear)
+       | uint32_t(DxvkPendingResourceOp::RenderPass)
+       | uint32_t(DxvkPendingResourceOp::NonDefaultLayout))
+      : uint32_t(DxvkPendingResourceOp::ShadowBuffer);
+
+    bool doNotWait = (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) != 0u;
+
+    auto flushDeferredOps = [&] () {
+      if (!(m_csThread.pendingResourceOps() & relevantOps))
+        return;
+
+      Rc<DxvkPagedResource> resource = const_cast<DxvkPagedResource&>(Resource).tryAcquire();
+
+      if (resource != nullptr) {
+        EmitCs([cResource = std::move(resource)] (DxvkContext* ctx) {
+          ctx->flushDeferredResourceOps(cResource);
+        });
+        SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+      }
+    };
+
+    // Wait for any CS chunk using the resource to execute, and materialize
+    // deferred clears, discards, active render passes, or layout restores
+    // targeting the resource before checking whether the GPU still uses it.
+    if (!doNotWait) {
+      if (isImage || !Resource.isInUse(access) || (m_csThread.pendingResourceOps() & relevantOps))
+        SynchronizeCsThread(SequenceNumber);
+
+      flushDeferredOps();
+
+      if (!Resource.isInUse(access))
+        return true;
+    } else if (!Resource.isInUse(access)) {
       SynchronizeCsThread(SequenceNumber);
+
+      if (!Resource.isInUse(access))
+        flushDeferredOps();
 
       if (!Resource.isInUse(access))
         return true;
@@ -1104,7 +1138,7 @@ namespace dxvk {
         MapType != D3D11_MAP_READ ? "_WRITE" : "", ")");
     }
 
-    if (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) {
+    if (doNotWait) {
       // We don't have to wait, but misbehaving games may
       // still try to spin on `Map` until the resource is
       // idle, so we should flush pending commands
@@ -1112,9 +1146,9 @@ namespace dxvk {
       return false;
     } else {
       // Make sure pending commands using the resource get
-      // executed on the the GPU if we have to wait for it
+      // executed on the GPU if we have to wait for it
       ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
-      SynchronizeCsThread(SequenceNumber);
+      SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
 
       m_device->waitForResource(Resource, access);
       return true;

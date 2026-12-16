@@ -6009,6 +6009,257 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- BD-561: WaitForResourceIdle flushes deferred clears, discards, and active render passes ----
+  // ResolveSharedResourceDXGI (GDI GetDC and KeyedMutex ReleaseSync) calls WaitForResourceIdle before
+  // handing a surface to an external writer. A deferred clear or discard must execute and retire before
+  // WaitForResourceIdle returns, so it is visible externally and cannot replay later over external writes.
+  {
+    Microsoft::WRL::ComPtr<IBc250DxvkDevice2> engine2;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ctx1;
+
+    auto fnMapMemory = reinterpret_cast<PFN_vkMapMemory>(dev("vkMapMemory"));
+    auto fnUnmapMemory = reinterpret_cast<PFN_vkUnmapMemory>(dev("vkUnmapMemory"));
+    auto fnGetSubresourceLayout = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(dev("vkGetImageSubresourceLayout"));
+
+    VkImage bdImages[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkDeviceMemory bdMemory = VK_NULL_HANDLE;
+    bool bdHostMapped = false;
+    VkSubresourceLayout bdLayout = { };
+
+    VkImageCreateInfo bdInfo = imageInfo;
+    VkImageFormatProperties bdProps = { };
+    const bool bdLinear = vk.getPhysicalDeviceImageFormatProperties(physDev, bdInfo.format, bdInfo.imageType,
+      VK_IMAGE_TILING_LINEAR, bdInfo.usage, bdInfo.flags, &bdProps) == VK_SUCCESS;
+    if (bdLinear)
+      bdInfo.tiling = VK_IMAGE_TILING_LINEAR;
+
+    bool ok = SUCCEEDED(engine->QueryInterface(IID_PPV_ARGS(&engine2)))
+      && CheckHr(ctx.As(&ctx1), "BD-561: QueryInterface ID3D11DeviceContext1")
+      && vk.createImage(device, &bdInfo, nullptr, &bdImages[0]) == VK_SUCCESS
+      && vk.createImage(device, &bdInfo, nullptr, &bdImages[1]) == VK_SUCCESS;
+
+    if (ok) {
+      VkMemoryRequirements bdReq[2] = { };
+      vk.getImageMemoryRequirements(device, bdImages[0], &bdReq[0]);
+      vk.getImageMemoryRequirements(device, bdImages[1], &bdReq[1]);
+
+      uint32_t bdType = ~0u;
+      if (bdLinear && fnMapMemory && fnUnmapMemory && fnGetSubresourceLayout) {
+        const VkMemoryPropertyFlags hostFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint32_t i = 0u; i < memProps.memoryTypeCount && bdType == ~0u; i++) {
+          if ((bdReq[0].memoryTypeBits & (1u << i))
+           && (memProps.memoryTypes[i].propertyFlags & hostFlags) == hostFlags) {
+            bdType = i;
+            bdHostMapped = true;
+          }
+        }
+      }
+
+      if (bdType == ~0u) {
+        for (uint32_t i = 0u; i < memProps.memoryTypeCount && bdType == ~0u; i++) {
+          if ((bdReq[0].memoryTypeBits & (1u << i))
+           && (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            bdType = i;
+        }
+      }
+
+      VkMemoryAllocateInfo bdAlloc = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+      bdAlloc.allocationSize  = bdReq[0].size;
+      bdAlloc.memoryTypeIndex = bdType;
+
+      ok = bdType != ~0u && bdReq[0].size == bdReq[1].size
+        && vk.allocateMemory(device, &bdAlloc, nullptr, &bdMemory) == VK_SUCCESS
+        && vk.bindImageMemory(device, bdImages[0], bdMemory, 0u) == VK_SUCCESS
+        && vk.bindImageMemory(device, bdImages[1], bdMemory, 0u) == VK_SUCCESS;
+
+      if (ok && bdHostMapped) {
+        VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u };
+        fnGetSubresourceLayout(device, bdImages[0], &sub, &bdLayout);
+      }
+    }
+
+    Check(ok, "BD-561: shell creates two images bound to one memory for shared-surface sync");
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texA, texB;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtvA;
+
+    if (ok
+     && CheckHr(engine2->CreateTexture2DFromImage2(&rtDesc, &bdInfo, bdImages[0], &texA),
+          "BD-561: CreateTexture2DFromImage2 (creator)")
+     && CheckHr(engine2->CreateTexture2DFromImage2(&rtDesc, &bdInfo, bdImages[1], &texB),
+          "BD-561: CreateTexture2DFromImage2 (external alias)")
+     && CheckHr(d3d->CreateRenderTargetView(texA.Get(), &rtvDesc, &rtvA),
+          "BD-561: CreateRenderTargetView (creator)")) {
+      auto readPixel = [&] (ID3D11Texture2D* tex, UINT x, UINT y) {
+        std::array<int, 4> px = { -1, -1, -1, -1 };
+        ctx->CopyResource(staging.Get(), tex);
+        D3D11_MAPPED_SUBRESOURCE m = { };
+        if (SUCCEEDED(ctx->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &m))) {
+          const uint8_t* p = static_cast<const uint8_t*>(m.pData) + y * m.RowPitch + x * 4u;
+          px = { p[0], p[1], p[2], p[3] };
+          ctx->Unmap(staging.Get(), 0u);
+        }
+        return px;
+      };
+
+      auto readExternalPixel = [&] (UINT x, UINT y) {
+        if (bdHostMapped) {
+          std::array<int, 4> px = { -1, -1, -1, -1 };
+          void* mapped = nullptr;
+          if (fnMapMemory(device, bdMemory, 0u, VK_WHOLE_SIZE, 0u, &mapped) == VK_SUCCESS) {
+            const uint8_t* p = static_cast<const uint8_t*>(mapped) + bdLayout.offset + y * bdLayout.rowPitch + x * 4u;
+            px = { p[0], p[1], p[2], p[3] };
+            fnUnmapMemory(device, bdMemory);
+          }
+          return px;
+        }
+        return readPixel(texB.Get(), x, y);
+      };
+
+      auto writeExternalSolid = [&] (uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (bdHostMapped) {
+          void* mapped = nullptr;
+          const bool mappedOk = fnMapMemory(device, bdMemory, 0u, VK_WHOLE_SIZE, 0u, &mapped) == VK_SUCCESS;
+          Check(mappedOk, "BD-561: vkMapMemory external CPU write");
+          if (mappedOk) {
+            uint8_t* base = static_cast<uint8_t*>(mapped) + bdLayout.offset;
+            for (UINT y = 0u; y < H; y++) {
+              uint8_t* row = base + y * bdLayout.rowPitch;
+              for (UINT x = 0u; x < W; x++) {
+                row[x * 4u + 0u] = r;
+                row[x * 4u + 1u] = g;
+                row[x * 4u + 2u] = b;
+                row[x * 4u + 3u] = a;
+              }
+            }
+            fnUnmapMemory(device, bdMemory);
+          }
+          return;
+        }
+        const uint32_t color = uint32_t(r) | (uint32_t(g) << 8) | (uint32_t(b) << 16) | (uint32_t(a) << 24);
+        std::vector<uint32_t> pixels(W * H, color);
+        ctx->UpdateSubresource(texB.Get(), 0u, nullptr, pixels.data(), W * 4u, 0u);
+        CheckHr(engine->WaitForResourceIdle(texB.Get()), "BD-561: WaitForResourceIdle after solid write");
+      };
+
+      const float red[4]     = { 1.0f, 0.0f, 0.0f, 1.0f };
+      const float yellow[4]  = { 1.0f, 1.0f, 0.0f, 1.0f };
+      const float magenta[4] = { 1.0f, 0.0f, 1.0f, 1.0f };
+
+      // Case 1: Deferred clear -> WaitForResourceIdle -> direct external read and direct external write (GDI GetDC)
+      {
+        const uint32_t blueColor = 0xffff0000u;
+        std::vector<uint32_t> bluePixels(W * H, blueColor);
+        ctx->UpdateSubresource(texA.Get(), 0u, nullptr, bluePixels.data(), W * 4u, 0u);
+        CheckHr(engine->WaitForResourceIdle(texA.Get()), "BD-561: WaitForResourceIdle after blue init");
+      }
+      ctx->ClearRenderTargetView(rtvA.Get(), red);
+      CheckHr(engine->WaitForResourceIdle(texA.Get()), "BD-561: WaitForResourceIdle after deferred ClearRenderTargetView");
+      Check(engine->IsResourceBusy(texA.Get(), 0u) == S_OK, "BD-561: resource is idle after WaitForResourceIdle");
+
+      auto afterClear = readExternalPixel(0u, 0u);
+      std::printf("      BD-561 case 1a (external read after deferred clear, hostMapped=%d): (%d,%d,%d)\n",
+        int(bdHostMapped), afterClear[0], afterClear[1], afterClear[2]);
+      Check(similar(afterClear, 255, 0, 0, 2),
+        "BD-561: deferred clear is flushed and visible externally after WaitForResourceIdle");
+
+      // External writer draws green directly to memory (no D3D11 Flush in between);
+      // subsequent D3D11 read through creator must NOT replay the stale red clear over green.
+      writeExternalSolid(0u, 255u, 0u, 255u);
+      auto afterExtWrite = readPixel(texA.Get(), 0u, 0u);
+      std::printf("      BD-561 case 1b (creator read after external green write): (%d,%d,%d)\n",
+        afterExtWrite[0], afterExtWrite[1], afterExtWrite[2]);
+      Check(similar(afterExtWrite, 0, 255, 0, 2),
+        "BD-561: external write after WaitForResourceIdle is not overwritten by stale deferred clear");
+
+      // Case 2: Deferred discard -> WaitForResourceIdle -> external write -> partial draw preserves external pixels
+      ctx1->DiscardView(rtvA.Get());
+      CheckHr(engine->WaitForResourceIdle(texA.Get()), "BD-561: WaitForResourceIdle after deferred DiscardView");
+      Check(engine->IsResourceBusy(texA.Get(), 0u) == S_OK, "BD-561: resource is idle after deferred DiscardView wait");
+
+      writeExternalSolid(0u, 255u, 0u, 255u);
+      ID3D11RenderTargetView* bdRtvs[] = { rtvA.Get() };
+      ctx->IASetInputLayout(layout.Get());
+      ctx->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+      ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      ctx->VSSetShader(vs.Get(), nullptr, 0u);
+      ctx->PSSetShader(ps.Get(), nullptr, 0u);
+      ctx->RSSetViewports(1u, &viewport);
+      ctx->OMSetRenderTargets(1u, bdRtvs, nullptr);
+      ctx->Draw(3u, 0u);
+      ctx->OMSetRenderTargets(1u, rtvs, nullptr);
+
+      auto afterDiscardDrawCorner = readPixel(texA.Get(), W - 1u, H - 1u);
+      auto afterDiscardDrawTri    = readPixel(texA.Get(), 0u, 0u);
+      std::printf("      BD-561 case 2 (after discard + wait + green + draw): tri=(%d,%d,%d) corner=(%d,%d,%d)\n",
+        afterDiscardDrawTri[0], afterDiscardDrawTri[1], afterDiscardDrawTri[2],
+        afterDiscardDrawCorner[0], afterDiscardDrawCorner[1], afterDiscardDrawCorner[2]);
+      Check(similar(afterDiscardDrawCorner, 0, 255, 0, 2) && afterDiscardDrawTri[0] > 230,
+        "BD-561: deferred discard retired by WaitForResourceIdle does not wipe later external writes");
+
+      // Case 3: Active render pass + deferred clear -> WaitForResourceIdle -> external read and write
+      ctx->OMSetRenderTargets(1u, bdRtvs, nullptr);
+      ctx->Draw(3u, 0u);
+      ctx->ClearRenderTargetView(rtvA.Get(), yellow);
+      CheckHr(engine->WaitForResourceIdle(texA.Get()), "BD-561: WaitForResourceIdle with active pass + deferred clear");
+      Check(engine->IsResourceBusy(texA.Get(), 0u) == S_OK, "BD-561: resource idle after active pass + deferred clear wait");
+      ctx->OMSetRenderTargets(1u, rtvs, nullptr);
+
+      auto afterActivePassTri    = readExternalPixel(0u, 0u);
+      auto afterActivePassCorner = readExternalPixel(W - 1u, H - 1u);
+      std::printf("      BD-561 case 3a (active pass + yellow clear): (0,0)=(%d,%d,%d) corner=(%d,%d,%d)\n",
+        afterActivePassTri[0], afterActivePassTri[1], afterActivePassTri[2],
+        afterActivePassCorner[0], afterActivePassCorner[1], afterActivePassCorner[2]);
+      Check(similar(afterActivePassTri, 255, 255, 0, 2) && similar(afterActivePassCorner, 255, 255, 0, 2),
+        "BD-561: active render pass ends cleanly and deferred clear executes before WaitForResourceIdle returns");
+
+      writeExternalSolid(0u, 255u, 255u, 255u);
+      auto afterActiveExt = readPixel(texA.Get(), 0u, 0u);
+      Check(similar(afterActiveExt, 0, 255, 255, 2),
+        "BD-561: external cyan write after active-pass WaitForResourceIdle is preserved");
+
+      // Case 4: Already-idle resource with an unrelated deferred clear pending on rt
+      ctx->ClearRenderTargetView(rtv.Get(), magenta);
+      CheckHr(engine->WaitForResourceIdle(texA.Get()), "BD-561: WaitForResourceIdle on already-idle resource");
+      Check(engine->IsResourceBusy(texA.Get(), 0u) == S_OK, "BD-561: already-idle resource remains idle");
+      Check(similar(readPixel(texA.Get(), 0u, 0u), 0, 255, 255, 2),
+        "BD-561: already-idle resource contents unchanged");
+      Check(similar(readPixel(rt.Get(), 0u, 0u), 255, 0, 255, 2),
+        "BD-561: unrelated deferred clear on rt remains intact");
+
+      // Case 5: Engine-private (non-shared) render target with active pass + deferred clear
+      D3D11_TEXTURE2D_DESC privDesc = { W, H, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, { 1u, 0u },
+        D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0u, 0u };
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> privTex;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> privRtv;
+      if (CheckHr(d3d->CreateTexture2D(&privDesc, nullptr, &privTex), "BD-561: CreateTexture2D (non-shared RT)")
+       && CheckHr(d3d->CreateRenderTargetView(privTex.Get(), &rtvDesc, &privRtv), "BD-561: CreateRenderTargetView (non-shared RT)")) {
+        ID3D11RenderTargetView* privRtvs[] = { privRtv.Get() };
+        ctx->OMSetRenderTargets(1u, privRtvs, nullptr);
+        ctx->Draw(3u, 0u);
+        ctx->ClearRenderTargetView(privRtv.Get(), magenta);
+        CheckHr(engine->WaitForResourceIdle(privTex.Get()), "BD-561: WaitForResourceIdle on non-shared RT");
+        Check(engine->IsResourceBusy(privTex.Get(), 0u) == S_OK, "BD-561: non-shared RT is idle after WaitForResourceIdle");
+        ctx->OMSetRenderTargets(1u, rtvs, nullptr);
+        Check(similar(readPixel(privTex.Get(), 0u, 0u), 255, 0, 255, 2),
+          "BD-561: non-shared RT active pass + deferred clear produces magenta");
+      }
+
+      rtvA.Reset();
+      CheckHr(engine->WaitForResourceIdle(texA.Get()), "BD-561: WaitForResourceIdle (creator, cleanup)");
+      CheckHr(engine->WaitForResourceIdle(texB.Get()), "BD-561: WaitForResourceIdle (alias, cleanup)");
+      texA.Reset();
+      texB.Reset();
+    }
+
+    for (VkImage bdImage : bdImages) {
+      if (bdImage)
+        vk.destroyImage(device, bdImage, nullptr);
+    }
+    if (bdMemory)
+      vk.freeMemory(device, bdMemory, nullptr);
+  }
+
   // ---- stream output of the vertex program, without a geometry program ----
   {
     UINT posReg = ~0u, colReg = ~0u;

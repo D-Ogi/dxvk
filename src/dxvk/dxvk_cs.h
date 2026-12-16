@@ -569,6 +569,14 @@ namespace dxvk {
       return m_seqOrdered.load();
     }
 
+    /**
+     * \brief Queries pending deferred resource operation mask on the context
+     * \returns Bitmask of \ref DxvkPendingResourceOp values
+     */
+    uint32_t pendingResourceOps() const {
+      return m_context->pendingResourceOps();
+    }
+
   private:
 
     Rc<DxvkDevice>              m_device;
