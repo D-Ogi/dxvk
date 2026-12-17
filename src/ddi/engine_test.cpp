@@ -6260,6 +6260,336 @@ int main(int argc, char** argv) {
       vk.freeMemory(device, bdMemory, nullptr);
   }
 
+  // ---- WDDM 2.0 TextureLayout validation & MapOnDefault / STAGING / DYNAMIC ROW_MAJOR (c9edf01d, caa1894d) ----
+  {
+    Microsoft::WRL::ComPtr<ID3D11Device3> d3d3;
+    if (CheckHr(d3d.As(&d3d3), "TextureLayout: QueryInterface ID3D11Device3")) {
+      auto make2d = [] (UINT w, UINT h, UINT mips, UINT arr, DXGI_FORMAT fmt, UINT samples,
+                        D3D11_USAGE usage, UINT bind, UINT cpu, UINT misc, D3D11_TEXTURE_LAYOUT layout) {
+        D3D11_TEXTURE2D_DESC1 d = { };
+        d.Width = w; d.Height = h; d.MipLevels = mips; d.ArraySize = arr;
+        d.Format = fmt; d.SampleDesc = { samples, 0u };
+        d.Usage = usage; d.BindFlags = bind; d.CPUAccessFlags = cpu; d.MiscFlags = misc;
+        d.TextureLayout = layout;
+        return d;
+      };
+      auto make3d = [] (UINT w, UINT h, UINT depth, UINT mips, DXGI_FORMAT fmt,
+                        D3D11_USAGE usage, UINT bind, UINT cpu, UINT misc, D3D11_TEXTURE_LAYOUT layout) {
+        D3D11_TEXTURE3D_DESC1 d = { };
+        d.Width = w; d.Height = h; d.Depth = depth; d.MipLevels = mips;
+        d.Format = fmt;
+        d.Usage = usage; d.BindFlags = bind; d.CPUAccessFlags = cpu; d.MiscFlags = misc;
+        d.TextureLayout = layout;
+        return d;
+      };
+
+      // 1. 2D STAGING + ROW_MAJOR (multi-mip, multi-array, RGBA8, depth/stencil, NV12, P010, YUY2)
+      {
+        auto d = make2d(16u, 16u, 3u, 2u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_STAGING, 0u, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&d, nullptr, nullptr) == S_FALSE,
+          "TextureLayout: 2D STAGING + ROW_MAJOR m3 a2 probe returns S_FALSE");
+        Microsoft::WRL::ComPtr<ID3D11Texture2D1> tex;
+        if (CheckHr(d3d3->CreateTexture2D1(&d, nullptr, &tex),
+            "TextureLayout: 2D STAGING + ROW_MAJOR m3 a2 RGBA8")) {
+          D3D11_MAPPED_SUBRESOURCE m = { };
+          if (CheckHr(ctx->Map(tex.Get(), 5u, D3D11_MAP_WRITE, 0u, &m), "TextureLayout: Map WRITE 2D STAGING ROW_MAJOR sub5")) {
+            auto* p = static_cast<uint8_t*>(m.pData);
+            p[0] = 0xAAu; p[1] = 0xBBu; p[2] = 0xCCu; p[3] = 0xDDu;
+            ctx->Unmap(tex.Get(), 5u);
+          }
+          m = { };
+          if (CheckHr(ctx->Map(tex.Get(), 5u, D3D11_MAP_READ, 0u, &m), "TextureLayout: Map READ 2D STAGING ROW_MAJOR sub5")) {
+            const auto* p = static_cast<const uint8_t*>(m.pData);
+            Check(p[0] == 0xAAu && p[1] == 0xBBu && p[2] == 0xCCu && p[3] == 0xDDu,
+              "TextureLayout: 2D STAGING ROW_MAJOR sub5 round-trip preserves bytes");
+            ctx->Unmap(tex.Get(), 5u);
+          }
+        }
+
+        const DXGI_FORMAT stagingDsFormats[] = {
+          DXGI_FORMAT_D16_UNORM,
+          DXGI_FORMAT_D24_UNORM_S8_UINT,
+          DXGI_FORMAT_D32_FLOAT,
+          DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        };
+        for (DXGI_FORMAT fmt : stagingDsFormats) {
+          auto ds = make2d(16u, 16u, 2u, 2u, fmt, 1u,
+            D3D11_USAGE_STAGING, 0u, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+          Microsoft::WRL::ComPtr<ID3D11Texture2D1> dsTex;
+          if (CheckHr(d3d3->CreateTexture2D1(&ds, nullptr, &dsTex), "TextureLayout: 2D STAGING + ROW_MAJOR depth/stencil")) {
+            D3D11_MAPPED_SUBRESOURCE m = { };
+            if (CheckHr(ctx->Map(dsTex.Get(), 0u, D3D11_MAP_WRITE, 0u, &m), "TextureLayout: Map WRITE 2D STAGING ROW_MAJOR DS")) {
+              static_cast<uint8_t*>(m.pData)[0] = 0x5Au;
+              ctx->Unmap(dsTex.Get(), 0u);
+            }
+            if (CheckHr(ctx->Map(dsTex.Get(), 0u, D3D11_MAP_READ, 0u, &m), "TextureLayout: Map READ 2D STAGING ROW_MAJOR DS")) {
+              Check(static_cast<const uint8_t*>(m.pData)[0] == 0x5Au,
+                "TextureLayout: 2D STAGING ROW_MAJOR DS round-trip preserves byte");
+              ctx->Unmap(dsTex.Get(), 0u);
+            }
+          }
+        }
+
+        struct VideoStagingCase { DXGI_FORMAT fmt; UINT arr; const char* name; };
+        const VideoStagingCase videoCases[] = {
+          { DXGI_FORMAT_NV12, 2u, "NV12" },
+          { DXGI_FORMAT_P010, 2u, "P010" },
+          { DXGI_FORMAT_YUY2, 1u, "YUY2" },
+        };
+        for (const auto& vc : videoCases) {
+          UINT fmtSupport = 0u;
+          if (FAILED(d3d->CheckFormatSupport(vc.fmt, &fmtSupport)) || !(fmtSupport & D3D11_FORMAT_SUPPORT_TEXTURE2D))
+            continue;
+          auto vd = make2d(16u, 16u, 1u, vc.arr, vc.fmt, 1u,
+            D3D11_USAGE_STAGING, 0u, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+          Microsoft::WRL::ComPtr<ID3D11Texture2D1> vTex;
+          if (CheckHr(d3d3->CreateTexture2D1(&vd, nullptr, &vTex), "TextureLayout: 2D STAGING + ROW_MAJOR video format")) {
+            D3D11_MAPPED_SUBRESOURCE m = { };
+            if (CheckHr(ctx->Map(vTex.Get(), 0u, D3D11_MAP_WRITE, 0u, &m), "TextureLayout: Map WRITE 2D STAGING ROW_MAJOR video")) {
+              static_cast<uint8_t*>(m.pData)[0] = 0x7Eu;
+              ctx->Unmap(vTex.Get(), 0u);
+            }
+            if (CheckHr(ctx->Map(vTex.Get(), 0u, D3D11_MAP_READ, 0u, &m), "TextureLayout: Map READ 2D STAGING ROW_MAJOR video")) {
+              Check(static_cast<const uint8_t*>(m.pData)[0] == 0x7Eu,
+                "TextureLayout: 2D STAGING ROW_MAJOR video round-trip preserves byte");
+              ctx->Unmap(vTex.Get(), 0u);
+            }
+          }
+        }
+      }
+
+      // 2. 2D & 3D STAGING + 64K_STANDARD_SWIZZLE (Windows d3d11.dll ignores TextureLayout on STAGING)
+      {
+        auto s2 = make2d(16u, 16u, 2u, 2u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_STAGING, 0u, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D1> t2;
+        CheckHr(d3d3->CreateTexture2D1(&s2, nullptr, &t2), "TextureLayout: 2D STAGING + 64K_STANDARD_SWIZZLE admitted");
+
+        auto s3 = make3d(8u, 8u, 4u, 2u, DXGI_FORMAT_R8G8B8A8_UNORM,
+          D3D11_USAGE_STAGING, 0u, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE);
+        Microsoft::WRL::ComPtr<ID3D11Texture3D1> t3;
+        CheckHr(d3d3->CreateTexture3D1(&s3, nullptr, &t3), "TextureLayout: 3D STAGING + 64K_STANDARD_SWIZZLE admitted");
+      }
+
+      // 3. 3D STAGING + ROW_MAJOR (multi-mip)
+      {
+        auto s3 = make3d(8u, 8u, 4u, 2u, DXGI_FORMAT_R8G8B8A8_UNORM,
+          D3D11_USAGE_STAGING, 0u, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Microsoft::WRL::ComPtr<ID3D11Texture3D1> t3;
+        if (CheckHr(d3d3->CreateTexture3D1(&s3, nullptr, &t3), "TextureLayout: 3D STAGING + ROW_MAJOR m2")) {
+          D3D11_MAPPED_SUBRESOURCE m = { };
+          if (CheckHr(ctx->Map(t3.Get(), 0u, D3D11_MAP_WRITE, 0u, &m), "TextureLayout: Map WRITE 3D STAGING ROW_MAJOR")) {
+            auto* slice3 = static_cast<uint8_t*>(m.pData) + 3u * m.DepthPitch;
+            slice3[0] = 0x31u; slice3[1] = 0x41u; slice3[2] = 0x59u; slice3[3] = 0x26u;
+            ctx->Unmap(t3.Get(), 0u);
+          }
+          m = { };
+          if (CheckHr(ctx->Map(t3.Get(), 0u, D3D11_MAP_READ, 0u, &m), "TextureLayout: Map READ 3D STAGING ROW_MAJOR")) {
+            const auto* slice3 = static_cast<const uint8_t*>(m.pData) + 3u * m.DepthPitch;
+            Check(slice3[0] == 0x31u && slice3[1] == 0x41u && slice3[2] == 0x59u && slice3[3] == 0x26u,
+              "TextureLayout: 3D STAGING ROW_MAJOR slice 3 round-trip preserves bytes");
+            ctx->Unmap(t3.Get(), 0u);
+          }
+        }
+      }
+
+      // 4. 2D & 3D DYNAMIC + ROW_MAJOR (m1 a1)
+      {
+        auto dyn2 = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D1> t2;
+        if (CheckHr(d3d3->CreateTexture2D1(&dyn2, nullptr, &t2), "TextureLayout: 2D DYNAMIC + ROW_MAJOR m1 a1")) {
+          D3D11_MAPPED_SUBRESOURCE m = { };
+          if (CheckHr(ctx->Map(t2.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m), "TextureLayout: Map WRITE_DISCARD 2D DYNAMIC ROW_MAJOR")) {
+            static_cast<uint8_t*>(m.pData)[0] = 0x42u;
+            ctx->Unmap(t2.Get(), 0u);
+          }
+        }
+
+        auto dyn3 = make3d(4u, 4u, 4u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM,
+          D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Microsoft::WRL::ComPtr<ID3D11Texture3D1> t3;
+        if (CheckHr(d3d3->CreateTexture3D1(&dyn3, nullptr, &t3), "TextureLayout: 3D DYNAMIC + ROW_MAJOR m1")) {
+          D3D11_MAPPED_SUBRESOURCE m = { };
+          if (CheckHr(ctx->Map(t3.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m), "TextureLayout: Map WRITE_DISCARD 3D DYNAMIC ROW_MAJOR")) {
+            static_cast<uint8_t*>(m.pData)[0] = 0x43u;
+            ctx->Unmap(t3.Get(), 0u);
+          }
+        }
+      }
+
+      // 5. 2D DEFAULT + ROW_MAJOR + BindFlags=0 + CPU_READ|WRITE with depth/stencil & typeless DS formats
+      {
+        const DXGI_FORMAT defaultDsFormats[] = {
+          DXGI_FORMAT_D16_UNORM,
+          DXGI_FORMAT_D24_UNORM_S8_UINT,
+          DXGI_FORMAT_D32_FLOAT,
+          DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+          DXGI_FORMAT_R24G8_TYPELESS,
+          DXGI_FORMAT_R32G8X24_TYPELESS,
+        };
+        for (DXGI_FORMAT fmt : defaultDsFormats) {
+          auto d = make2d(16u, 16u, 1u, 1u, fmt, 1u,
+            D3D11_USAGE_DEFAULT, 0u, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+          Microsoft::WRL::ComPtr<ID3D11Texture2D1> dsTex;
+          if (CheckHr(d3d3->CreateTexture2D1(&d, nullptr, &dsTex), "TextureLayout: 2D DEFAULT + ROW_MAJOR + Bind=0 DS format")) {
+            D3D11_MAPPED_SUBRESOURCE m = { };
+            if (CheckHr(ctx->Map(dsTex.Get(), 0u, D3D11_MAP_WRITE, 0u, &m), "TextureLayout: Map WRITE 2D DEFAULT ROW_MAJOR DS")) {
+              std::memset(m.pData, 0, m.DepthPitch);
+              if (fmt == DXGI_FORMAT_D32_FLOAT) {
+                float v = 0.5f;
+                std::memcpy(m.pData, &v, sizeof(v));
+              } else if (fmt == DXGI_FORMAT_D16_UNORM) {
+                uint16_t v = 0x8000u;
+                std::memcpy(m.pData, &v, sizeof(v));
+              }
+              ctx->Unmap(dsTex.Get(), 0u);
+            }
+            m = { };
+            if (CheckHr(ctx->Map(dsTex.Get(), 0u, D3D11_MAP_READ, 0u, &m), "TextureLayout: Map READ 2D DEFAULT ROW_MAJOR DS")) {
+              if (fmt == DXGI_FORMAT_D32_FLOAT) {
+                float v = 0.0f;
+                std::memcpy(&v, m.pData, sizeof(v));
+                Check(v == 0.5f, "TextureLayout: 2D DEFAULT ROW_MAJOR D32_FLOAT round-trip preserves 0.5f");
+              } else if (fmt == DXGI_FORMAT_D16_UNORM) {
+                uint16_t v = 0u;
+                std::memcpy(&v, m.pData, sizeof(v));
+                Check(v == 0x8000u, "TextureLayout: 2D DEFAULT ROW_MAJOR D16_UNORM round-trip preserves 0x8000");
+              }
+              ctx->Unmap(dsTex.Get(), 0u);
+            }
+          }
+        }
+      }
+
+      // 6. 3D DEFAULT + ROW_MAJOR + BindFlags=0 + CPU_READ|WRITE (4x4x4 m1)
+      {
+        auto d3 = make3d(4u, 4u, 4u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM,
+          D3D11_USAGE_DEFAULT, 0u, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture3D1(&d3, nullptr, nullptr) == S_FALSE,
+          "TextureLayout: 3D DEFAULT + ROW_MAJOR m1 probe returns S_FALSE");
+        Microsoft::WRL::ComPtr<ID3D11Texture3D1> t3;
+        if (CheckHr(d3d3->CreateTexture3D1(&d3, nullptr, &t3), "TextureLayout: 3D DEFAULT + ROW_MAJOR 4x4x4 m1")) {
+          D3D11_MAPPED_SUBRESOURCE m = { };
+          if (CheckHr(ctx->Map(t3.Get(), 0u, D3D11_MAP_WRITE, 0u, &m), "TextureLayout: Map WRITE 3D DEFAULT ROW_MAJOR")) {
+            for (UINT z = 0u; z < 4u; z++) {
+              auto* slice = static_cast<uint8_t*>(m.pData) + z * m.DepthPitch;
+              slice[0] = uint8_t(0x10u + z);
+              slice[1] = uint8_t(0x20u + z);
+              slice[2] = uint8_t(0x30u + z);
+              slice[3] = 0xffu;
+            }
+            ctx->Unmap(t3.Get(), 0u);
+          }
+          m = { };
+          if (CheckHr(ctx->Map(t3.Get(), 0u, D3D11_MAP_READ, 0u, &m), "TextureLayout: Map READ 3D DEFAULT ROW_MAJOR")) {
+            bool allSlicesOk = true;
+            for (UINT z = 0u; z < 4u; z++) {
+              const auto* slice = static_cast<const uint8_t*>(m.pData) + z * m.DepthPitch;
+              allSlicesOk &= slice[0] == uint8_t(0x10u + z) && slice[1] == uint8_t(0x20u + z)
+                          && slice[2] == uint8_t(0x30u + z) && slice[3] == 0xffu;
+            }
+            Check(allSlicesOk, "TextureLayout: 3D DEFAULT ROW_MAJOR 4x4x4 round-trip preserves all 4 slices");
+            ctx->Unmap(t3.Get(), 0u);
+          }
+        }
+      }
+
+      // 7. Negative controls (E_INVALIDARG)
+      {
+        const uint32_t initPixels[16 * 16] = { };
+        const D3D11_SUBRESOURCE_DATA init2d = { initPixels, 16u * 4u, 0u };
+        const D3D11_SUBRESOURCE_DATA init3d = { initPixels, 4u * 4u, 16u * 4u };
+
+        auto immRow2 = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0u, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&immRow2, &init2d, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D IMMUTABLE + ROW_MAJOR rejected");
+
+        auto immRow3 = make3d(4u, 4u, 4u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM,
+          D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0u, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture3D1(&immRow3, &init3d, nullptr) == E_INVALIDARG,
+          "TextureLayout: 3D IMMUTABLE + ROW_MAJOR rejected");
+
+        auto immSwiz2 = immRow2; immSwiz2.TextureLayout = D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE;
+        Check(d3d3->CreateTexture2D1(&immSwiz2, &init2d, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D IMMUTABLE + 64K_STANDARD_SWIZZLE rejected");
+
+        auto defM2 = make2d(16u, 16u, 2u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0u, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&defM2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DEFAULT + ROW_MAJOR m2 rejected");
+
+        auto defA2 = make2d(16u, 16u, 1u, 2u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0u, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&defA2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DEFAULT + ROW_MAJOR a2 rejected");
+
+        auto defMs2 = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0u, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&defMs2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DEFAULT + ROW_MAJOR samples=2 rejected");
+
+        auto defBindDs = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_D32_FLOAT, 1u,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL, 0u, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&defBindDs, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DEFAULT + ROW_MAJOR + BIND_DEPTH_STENCIL rejected");
+
+        auto defTiled = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0u, D3D11_RESOURCE_MISC_TILED, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&defTiled, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DEFAULT + ROW_MAJOR + TILED rejected");
+
+        auto def3M2 = make3d(4u, 4u, 4u, 2u, DXGI_FORMAT_R8G8B8A8_UNORM,
+          D3D11_USAGE_DEFAULT, 0u, D3D11_CPU_ACCESS_READ, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture3D1(&def3M2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 3D DEFAULT + ROW_MAJOR m2 rejected");
+
+        auto dynM2 = make2d(16u, 16u, 2u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&dynM2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DYNAMIC + ROW_MAJOR m2 rejected");
+
+        auto dynA2 = make2d(16u, 16u, 1u, 2u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_ROW_MAJOR);
+        Check(d3d3->CreateTexture2D1(&dynA2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DYNAMIC + ROW_MAJOR a2 rejected");
+
+        auto defSwiz2 = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0u, 0u, D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE);
+        Check(d3d3->CreateTexture2D1(&defSwiz2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DEFAULT + 64K_STANDARD_SWIZZLE rejected");
+
+        auto defSwiz3 = make3d(4u, 4u, 4u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0u, 0u, D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE);
+        Check(d3d3->CreateTexture3D1(&defSwiz3, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 3D DEFAULT + 64K_STANDARD_SWIZZLE rejected");
+
+        auto dynSwiz2 = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, 0u, D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE);
+        Check(d3d3->CreateTexture2D1(&dynSwiz2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DYNAMIC + 64K_STANDARD_SWIZZLE rejected");
+
+        const auto invalidLayout = static_cast<D3D11_TEXTURE_LAYOUT>(3);
+        auto badDef2 = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0u, 0u, invalidLayout);
+        Check(d3d3->CreateTexture2D1(&badDef2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D DEFAULT + invalid enum 3 rejected");
+
+        auto badStg2 = make2d(16u, 16u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u,
+          D3D11_USAGE_STAGING, 0u, D3D11_CPU_ACCESS_READ, 0u, invalidLayout);
+        Check(d3d3->CreateTexture2D1(&badStg2, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 2D STAGING + invalid enum 3 rejected");
+
+        auto badDef3 = make3d(4u, 4u, 4u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM,
+          D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0u, 0u, invalidLayout);
+        Check(d3d3->CreateTexture3D1(&badDef3, nullptr, nullptr) == E_INVALIDARG,
+          "TextureLayout: 3D DEFAULT + invalid enum 3 rejected");
+      }
+    }
+  }
+
   // ---- stream output of the vertex program, without a geometry program ----
   {
     UINT posReg = ~0u, colReg = ~0u;
