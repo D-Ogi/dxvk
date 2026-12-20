@@ -115,3 +115,8 @@ dxvk_image_min_lod_test = executable('dxvk_image_min_lod_test', 'dxvk_image_min_
   install : false,
 )
 test('dxvk-image-min-lod', dxvk_image_min_lod_test)
+
+dxvk_image_usage_policy_test = executable('dxvk_image_usage_policy_test', 'dxvk_image_usage_policy_test.cpp',
+  install : false,
+)
+test('dxvk-image-usage-policy', dxvk_image_usage_policy_test)

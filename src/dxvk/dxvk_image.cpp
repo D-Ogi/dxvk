@@ -1,4 +1,5 @@
 #include "dxvk_image.h"
+#include "dxvk_image_usage_policy.h"
 
 #include "dxvk_device.h"
 #include "dxvk_image_min_lod.h"
@@ -145,8 +146,63 @@ namespace dxvk {
     // Always enable depth-stencil attachment usage for depth-stencil
     // formats since some internal operations rely on it. Read-only
     // versions of these make little sense to begin with.
-    if (lookupFormatInfo(createInfo.format)->aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+    if (lookupFormatInfo(createInfo.format)->aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
       m_info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+
+      // Private non-relocatable depth-stencil images (sparse or host-visible)
+      // cannot be recreated lazily by ensureImageCompatibility() when
+      // copyImageToBufferCs() or copyImageFb() needs VK_IMAGE_USAGE_SAMPLED_BIT.
+      // Externally shared images are excluded so their VkImageCreateInfo usage
+      // remains compatible with the external producer or consumer.
+      DxvkUpfrontDepthSampledInput sampledInput = { };
+      sampledInput.isDepthStencil  = true;
+      sampledInput.hasSampledUsage = (m_info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u;
+      sampledInput.isSparse        = (m_info.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u;
+      sampledInput.isHostVisible   = (memFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u;
+      sampledInput.isShared        = m_info.sharing.mode != DxvkSharedHandleMode::None;
+
+      if (dxvkNeedsUpfrontDepthSampledUsage(sampledInput)) {
+        DxvkFormatQuery formatQuery = { };
+        formatQuery.format = m_info.format;
+        formatQuery.type   = m_info.type;
+        formatQuery.tiling = m_info.tiling;
+        formatQuery.usage  = m_info.usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+        formatQuery.flags  = m_info.flags;
+
+        auto formatFeatures = device->getFormatFeatures(m_info.format);
+        VkFormatFeatureFlags2 tilingFeatures = (m_info.tiling == VK_IMAGE_TILING_LINEAR)
+          ? formatFeatures.linear
+          : formatFeatures.optimal;
+        auto limits = device->getFormatLimits(formatQuery);
+
+        DxvkUpfrontDepthSampledLimits checkLimits = { };
+        checkLimits.hasFormatLimits   = limits.has_value();
+        checkLimits.hasSampledFeature = (tilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) != 0u;
+        checkLimits.extentWidth       = m_info.extent.width;
+        checkLimits.extentHeight      = m_info.extent.height;
+        checkLimits.extentDepth       = m_info.extent.depth;
+        checkLimits.mipLevels         = m_info.mipLevels;
+        checkLimits.numLayers         = m_info.numLayers;
+        checkLimits.sampleCount       = uint32_t(m_info.sampleCount);
+
+        if (limits) {
+          checkLimits.maxExtentWidth        = limits->maxExtent.width;
+          checkLimits.maxExtentHeight       = limits->maxExtent.height;
+          checkLimits.maxExtentDepth        = limits->maxExtent.depth;
+          checkLimits.maxMipLevels          = limits->maxMipLevels;
+          checkLimits.maxArrayLayers        = limits->maxArrayLayers;
+          checkLimits.supportedSampleCounts = uint32_t(limits->sampleCounts);
+        }
+
+        if (dxvkCanEnableUpfrontDepthSampledUsage(checkLimits)) {
+          m_info.usage  |= VK_IMAGE_USAGE_SAMPLED_BIT;
+          m_info.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                        |  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+          m_info.access |= VK_ACCESS_SHADER_READ_BIT;
+          m_shaderStages = util::shaderStages(m_info.stages);
+        }
+      }
+    }
 
     // Check whether the unified layout path can be used once
     // we know all image properties
