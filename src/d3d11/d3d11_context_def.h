@@ -127,6 +127,10 @@ namespace dxvk {
     void TrackBufferSequenceNumber(
             D3D11Buffer*                  pResource);
 
+    void RecordResourceMinLod(
+            D3D11CommonTexture*           pResource,
+            float                         MinLod);
+
     D3D11_MAPPED_SUBRESOURCE FindMapEntry(
             uint64_t                      Coookie);
 

@@ -1,5 +1,7 @@
 #include <algorithm>
 
+#include "../dxvk/dxvk_image_min_lod.h"
+
 #include "d3d11_context.h"
 #include "d3d11_context_def.h"
 #include "d3d11_context_imm.h"
@@ -2737,21 +2739,49 @@ namespace dxvk {
   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::SetResourceMinLOD(
           ID3D11Resource*                   pResource,
           FLOAT                             MinLOD) {
-    static std::atomic<bool> s_errorShown = { false };
+    if (!pResource)
+      return;
 
-    if (!s_errorShown.exchange(true))
-      Logger::err("D3D11DeviceContext::SetResourceMinLOD: Not implemented");
+    D3D11CommonTexture* texture = GetCommonTexture(pResource);
+    if (!texture || !(texture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP))
+      return;
+
+    const float clamped = dxvkSanitizeResourceMinLod(MinLOD);
+
+    D3D10DeviceLock lock = LockContext();
+
+    if constexpr (!IsDeferred)
+      texture->SetMinLod(clamped);
+    else
+      GetTypedContext()->RecordResourceMinLod(texture, clamped);
+
+    Rc<DxvkImage> image = texture->GetImage();
+    if (image) {
+      EmitCs([
+        cImage  = std::move(image),
+        cMinLod = clamped
+      ] (DxvkContext* ctx) {
+        ctx->setImageMinLod(cImage, cMinLod);
+      });
+    }
   }
   
   
   template<typename ContextType>
   FLOAT STDMETHODCALLTYPE D3D11CommonContext<ContextType>::GetResourceMinLOD(ID3D11Resource* pResource) {
-    static std::atomic<bool> s_errorShown = { false };
+    if constexpr (IsDeferred)
+      return 0.0f;
 
-    if (!s_errorShown.exchange(true))
-      Logger::err("D3D11DeviceContext::GetResourceMinLOD: Not implemented");
+    if (!pResource)
+      return 0.0f;
 
-    return 0.0f;
+    D3D10DeviceLock lock = LockContext();
+
+    D3D11CommonTexture* texture = GetCommonTexture(pResource);
+    if (!texture || !(texture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP))
+      return 0.0f;
+
+    return texture->GetMinLod();
   }
 
 

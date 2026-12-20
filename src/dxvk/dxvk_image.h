@@ -3,6 +3,7 @@
 #include "dxvk_descriptor_pool.h"
 #include "dxvk_fence.h"
 #include "dxvk_format.h"
+#include "dxvk_image_min_lod.h"
 #include "dxvk_memory.h"
 #include "dxvk_sparse.h"
 #include "dxvk_util.h"
@@ -834,6 +835,32 @@ namespace dxvk {
     void trackLayout(const VkImageSubresourceRange& subresources, VkImageLayout layout);
 
     /**
+     * \brief Retrieves per-resource minimum LOD clamp
+     * \returns Sanitized minimum LOD clamp
+     */
+    float minLod() const {
+      return m_minLod;
+    }
+
+    /**
+     * \brief Updates per-resource minimum LOD clamp
+     *
+     * Must be called from the CS thread. Bumps the image version
+     * when the clamp changes so bound sampled views refresh.
+     * \param [in] minLod Sanitized minimum LOD clamp
+     * \returns \c true if the clamp changed
+     */
+    bool setMinLod(float minLod) {
+      minLod = dxvkSanitizeResourceMinLod(minLod);
+      if (m_minLod == minLod)
+        return false;
+
+      m_minLod = minLod;
+      m_version += 1u;
+      return true;
+    }
+
+    /**
      * \brief Sets debug name for the backing resource
      * \param [in] name New debug name
      */
@@ -861,6 +888,9 @@ namespace dxvk {
 
     bool                        m_unifiedLayoutEnabled = false;
     bool                        m_unifiedLayoutAvailable = false;
+    bool                        m_hasImageViewMinLod = false;
+
+    float                       m_minLod = 0.0f;
 
     Rc<DxvkKeyedMutex>          m_mutex       = nullptr;
 

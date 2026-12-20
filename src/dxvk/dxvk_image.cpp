@@ -1,6 +1,7 @@
 #include "dxvk_image.h"
 
 #include "dxvk_device.h"
+#include "dxvk_image_min_lod.h"
 
 namespace dxvk {
   
@@ -131,6 +132,7 @@ namespace dxvk {
 
     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
     m_unifiedLayoutAvailable = device->features().khrUnifiedImageLayouts.unifiedImageLayouts;
+    m_hasImageViewMinLod = device->features().extImageViewMinLod.minLod != VK_FALSE;
 
     // Assign debug name to image
     if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
@@ -180,6 +182,7 @@ namespace dxvk {
     m_allocator->registerResource(this);
 
     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+    m_hasImageViewMinLod = device->features().extImageViewMinLod.minLod != VK_FALSE;
 
     // Create backing storage for existing image resource
     DxvkAllocationInfo allocationInfo = { };
@@ -839,6 +842,22 @@ namespace dxvk {
     // but cannot legally pass them down to Vulkan
     if ((key.usage & ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != VK_IMAGE_USAGE_SAMPLED_BIT)
       key.packedSwizzle = 0u;
+
+    // Apply per-resource minimum LOD clamp only to D3D11 sampled SRV views that opted in,
+    // never to render targets, UAVs, or internal meta-operation views.
+    key.applyMinLod = VK_FALSE;
+    key.minLodFixed = 0u;
+    if (m_key.applyMinLod && (key.usage & ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) == VK_IMAGE_USAGE_SAMPLED_BIT) {
+      const auto clamp = dxvkComputeImageViewMinLod(
+        m_image->minLod(), key.mipIndex, key.mipCount, m_image->m_hasImageViewMinLod);
+
+      if (!clamp.valid)
+        return nullptr;
+
+      key.mipIndex    = clamp.mipIndex;
+      key.mipCount    = clamp.mipCount;
+      key.minLodFixed = clamp.minLodFixed;
+    }
 
     return m_image->m_storage->createImageView(key);
   }

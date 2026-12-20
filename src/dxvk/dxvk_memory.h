@@ -451,6 +451,10 @@ namespace dxvk {
     uint16_t layerCount = 0u;
     /// Packed component swizzle, with four bits per component
     uint16_t packedSwizzle = 0u;
+    /// Quantized 8.8 fixed-point minimum LOD clamp for VkImageViewMinLodCreateInfoEXT
+    uint16_t minLodFixed = 0u;
+    /// If true, apply the owning image's resource minLod clamp when creating sampled views
+    VkBool32 applyMinLod = VK_FALSE;
 
     size_t hash() const {
       DxvkHashState hash;
@@ -462,7 +466,8 @@ namespace dxvk {
       hash.add(uint32_t(allowTypeMismatch));
       hash.add(uint32_t(mipIndex) | (uint32_t(mipCount) << 16));
       hash.add(uint32_t(layerIndex) | (uint32_t(layerCount) << 16));
-      hash.add(uint32_t(packedSwizzle));
+      hash.add(uint32_t(packedSwizzle) | (uint32_t(minLodFixed) << 16));
+      hash.add(uint32_t(applyMinLod));
       return hash;
     }
 
@@ -477,7 +482,9 @@ namespace dxvk {
           && mipCount == other.mipCount
           && layerIndex == other.layerIndex
           && layerCount == other.layerCount
-          && packedSwizzle == other.packedSwizzle;
+          && packedSwizzle == other.packedSwizzle
+          && minLodFixed == other.minLodFixed
+          && applyMinLod == other.applyMinLod;
     }
 
     VkComponentMapping unpackSwizzle() const {

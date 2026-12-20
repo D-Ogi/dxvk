@@ -431,6 +431,16 @@ namespace dxvk {
   }
 
 
+  void D3D11DeferredContext::RecordResourceMinLod(
+          D3D11CommonTexture*         pResource,
+          float                       MinLod) {
+    m_commandList->AddResourceMinLod(
+      pResource->GetInterface(),
+      pResource->GetDimension(),
+      MinLod);
+  }
+
+
   D3D11_MAPPED_SUBRESOURCE D3D11DeferredContext::FindMapEntry(
           uint64_t                      Cookie) {
     // Recently mapped resources as well as entries with

@@ -110,3 +110,8 @@ dxvk_dep = declare_dependency(
   link_with           : [ dxvk_lib ],
   include_directories : [ dxvk_include_path ],
 )
+
+dxvk_image_min_lod_test = executable('dxvk_image_min_lod_test', 'dxvk_image_min_lod_test.cpp',
+  install : false,
+)
+test('dxvk-image-min-lod', dxvk_image_min_lod_test)

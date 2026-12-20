@@ -79,6 +79,9 @@ namespace dxvk {
       m_resources.push_back(std::move(entry));
     }
 
+    for (const auto& minLod : pCommandList->m_minLods)
+      m_minLods.push_back(minLod);
+
     // Return ID of the last chunk added. The command list
     // added can never be empty, so do not handle zero.
     return m_chunks.size() - 1;
@@ -105,6 +108,9 @@ namespace dxvk {
       while (j < m_resources.size() && m_resources[j].chunkId == i)
         TrackResourceSequenceNumber(m_resources[j++].ref, seq);
     }
+
+    for (const auto& entry : m_minLods)
+      ApplyResourceMinLod(entry.ref, entry.minLod);
   }
   
   
@@ -118,6 +124,18 @@ namespace dxvk {
     entry.chunkId = ChunkId;
 
     m_resources.push_back(std::move(entry));
+  }
+
+
+  void D3D11CommandList::AddResourceMinLod(
+          ID3D11Resource*     pResource,
+          D3D11_RESOURCE_DIMENSION ResourceType,
+          float               MinLod) {
+    ResourceMinLodEntry entry;
+    entry.ref = D3D11ResourceRef(pResource, 0u, ResourceType);
+    entry.minLod = MinLod;
+
+    m_minLods.push_back(std::move(entry));
   }
 
 
@@ -149,6 +167,30 @@ namespace dxvk {
         auto impl = static_cast<D3D11Texture3D*>(iface)->GetCommonTexture();
         impl->TrackSequenceNumber(Resource.GetSubresource(), Seq);
       } break;
+    }
+  }
+
+
+  void D3D11CommandList::ApplyResourceMinLod(
+    const D3D11ResourceRef&   Resource,
+          float               MinLod) {
+    ID3D11Resource* iface = Resource.Get();
+
+    switch (Resource.GetType()) {
+      case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+        static_cast<D3D11Texture1D*>(iface)->GetCommonTexture()->SetMinLod(MinLod);
+        break;
+
+      case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+        static_cast<D3D11Texture2D*>(iface)->GetCommonTexture()->SetMinLod(MinLod);
+        break;
+
+      case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+        static_cast<D3D11Texture3D*>(iface)->GetCommonTexture()->SetMinLod(MinLod);
+        break;
+
+      default:
+        break;
     }
   }
   

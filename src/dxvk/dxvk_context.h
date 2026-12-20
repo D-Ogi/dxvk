@@ -960,6 +960,17 @@ namespace dxvk {
       const Rc<DxvkImage>&            image,
             Rc<DxvkResourceAllocation>&& slice,
             VkImageLayout             layout);
+
+    /**
+     * \brief Updates an image's per-resource minimum LOD clamp
+     *
+     * Invalidates bound shader views when the clamp value changes.
+     * \param [in] image Target image
+     * \param [in] minLod Sanitized minimum LOD clamp
+     */
+    void setImageMinLod(
+      const Rc<DxvkImage>&            image,
+            float                     minLod);
     
     /**
      * \brief Invalidates image content and add usage flag

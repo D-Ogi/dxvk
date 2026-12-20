@@ -80,6 +80,8 @@ namespace dxvk {
       viewInfo.aspects = formatInfo.Aspect;
       viewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
       viewInfo.packedSwizzle = DxvkImageViewKey::packSwizzle(formatInfo.Swizzle);
+      viewInfo.applyMinLod = (texture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP)
+        ? VK_TRUE : VK_FALSE;
 
       // Shaders expect the stencil value in the G component
       if (viewInfo.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {

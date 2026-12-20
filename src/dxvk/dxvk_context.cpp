@@ -1792,6 +1792,14 @@ namespace dxvk {
   }
 
 
+  void DxvkContext::setImageMinLod(
+    const Rc<DxvkImage>&            image,
+          float                     minLod) {
+    if (image->setMinLod(minLod))
+      m_descriptorState.dirtyViews(image->getShaderStages());
+  }
+
+
   void DxvkContext::invalidateImageWithUsage(
     const Rc<DxvkImage>&            image,
           Rc<DxvkResourceAllocation>&& slice,

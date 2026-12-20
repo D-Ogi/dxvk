@@ -43,6 +43,11 @@ namespace dxvk {
             UINT                Subresource,
             uint64_t            ChunkId);
 
+    void AddResourceMinLod(
+            ID3D11Resource*     pResource,
+            D3D11_RESOURCE_DIMENSION ResourceType,
+            float               MinLod);
+
   private:
 
     struct ChunkEntry {
@@ -58,17 +63,27 @@ namespace dxvk {
       uint64_t          chunkId;
     };
 
+    struct ResourceMinLodEntry {
+      D3D11ResourceRef  ref;
+      float             minLod = 0.0f;
+    };
+
     UINT m_contextFlags = 0u;
 
     std::vector<ChunkEntry>             m_chunks;
     std::vector<Com<D3D11Query, false>> m_queries;
     std::vector<TrackedResource>        m_resources;
+    std::vector<ResourceMinLodEntry>    m_minLods;
 
     D3DDestructionNotifier              m_destructionNotifier;
 
     void TrackResourceSequenceNumber(
       const D3D11ResourceRef&   Resource,
             uint64_t            Seq);
+
+    void ApplyResourceMinLod(
+      const D3D11ResourceRef&   Resource,
+            float               MinLod);
     
   };
   

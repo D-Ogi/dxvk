@@ -231,6 +231,12 @@ namespace dxvk {
     VkImageViewUsageCreateInfo usage = { VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO };
     usage.usage = key.usage;
 
+    VkImageViewMinLodCreateInfoEXT minLodInfo = { VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT };
+    if (key.minLodFixed > 0u && m_device->features().extImageViewMinLod.minLod) {
+      minLodInfo.minLod = float(key.minLodFixed) / 256.0f;
+      usage.pNext = &minLodInfo;
+    }
+
     VkImageViewCreateInfo viewInfo = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &usage };
     viewInfo.image = m_image;
     viewInfo.viewType = key.viewType;

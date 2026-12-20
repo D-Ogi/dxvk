@@ -544,6 +544,22 @@ namespace dxvk {
     }
 
     /**
+     * \brief Updates cached per-resource minimum LOD clamp
+     * \param [in] MinLod Sanitized minimum LOD clamp
+     */
+    void SetMinLod(float MinLod) {
+      m_minLod.store(MinLod, std::memory_order_relaxed);
+    }
+
+    /**
+     * \brief Retrieves cached per-resource minimum LOD clamp
+     * \returns Minimum LOD clamp
+     */
+    float GetMinLod() const {
+      return m_minLod.load(std::memory_order_relaxed);
+    }
+
+    /**
      * \brief Sets debug name for texture
      *
      * Passes the given name to the backing image or buffer.
@@ -608,6 +624,8 @@ namespace dxvk {
 
     // bc250 (BD-309): staging buffers get memory of their own (d3d11.offerDedicatedStagingSize)
     bool                          m_dedicatedStaging = false;
+
+    std::atomic<float>            m_minLod = { 0.0f };
 
     void CreateMappedBuffer(
             UINT                  Subresource);
