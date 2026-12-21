@@ -9,6 +9,7 @@
 #include "../util/util_small_vector.h"
 
 #include "d3d11_device_child.h"
+#include "d3d11_util.h"
 
 namespace dxvk {
 
@@ -34,10 +35,49 @@ namespace dxvk {
   };
 
 
-  struct D3D11InstanceData {
-    uint32_t data = 0u;
-    uint32_t functionTable = 0u;
+  /**
+   * \brief Resolved data of one interface slot
+   *
+   * What D3D11DDIARG_POINTERDATA holds, one field per member. The DDI path of
+   * a driver on top of this engine gets these values from the runtime, which
+   * has already resolved the class instances, so this is the whole input of an
+   * interface slot together with its function table identifier.
+   */
+  struct D3D11PointerData {
+    uint32_t cbOffset = 0u;
+    uint32_t cbId = 0u;
+    uint32_t baseSampler = 0u;
+    uint32_t baseTexture = 0u;
   };
+
+
+  struct D3D11InstanceData {
+    /* dxbc_spv::dxbc::InstanceData::DefaultFunctionTable. Repeated here so that
+     * this header stays free of the dxbc-spirv includes; a static assertion in
+     * d3d11_class_linkage.cpp keeps the two in step. */
+    constexpr static uint32_t DefaultFunctionTable = ~0u;
+
+    uint32_t data = 0u;
+    uint32_t functionTable = DefaultFunctionTable;
+  };
+
+
+  /** Packs resolved interface slot data the way the shader reads it. The field
+   *  order of the packed dword is the one of dxbc_spv::dxbc::InstanceData, not
+   *  the one of D3D11DDIARG_POINTERDATA, so each field is placed on its own.
+   *  The values are passed through unchanged. */
+  D3D11InstanceData EncodeInstanceData(
+          uint32_t                    FunctionTable,
+    const D3D11PointerData&           PointerData);
+
+
+  /** Marks the whole shader model 5.0 binding range of one stage as used. A
+   *  shader that calls through an interface reads its constant buffers, shader
+   *  resources and samplers with an index it computes at run time, and declares
+   *  none of them, so a mask built from the declarations alone would filter out
+   *  every slot the application binds for them. */
+  void SetInterfaceBindingMask(
+          D3D11BindingMask&           Mask);
 
 
   class D3D11InterfaceInfo {

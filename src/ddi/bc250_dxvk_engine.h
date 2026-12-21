@@ -4,7 +4,7 @@
  * UserModeDriverName DLL) and its DXVK engine ("engine", amdgpu_wddm_dxvk.dll, DXVK fork branch
  * amdgpu-wddm/ddi-engine).
  *
- * Revision r15, ABI 1.10. This file in the DXVK fork is the only copy; the shell includes it from the DXVK
+ * Revision r16, ABI 1.11. This file in the DXVK fork is the only copy; the shell includes it from the DXVK
  * source checkout it builds against, like its other DXVK-facing headers.
  *
  * Versions. A minor version adds and never changes: an engine of minor n serves a shell built for any minor
@@ -50,6 +50,9 @@
  *        is at the end of BC250_DXVK_DEVICE_CREATE_INFO: the engine reads it only when info->Size includes it,
  *        accepts the v1.0..1.9 size BC250_DXVK_DEVICE_CREATE_INFO_SIZE_1_9, and refuses any smaller or
  *        intermediate size with E_INVALIDARG.
+ *   1.11 r16: IBc250DxvkDevice8 (SetShaderWithIfaces, GetMaxIfaceSlots): the shader of one stage together with the
+ *        data of its interface slots, for PFND3D11DDI_SETSHADER_WITH_IFACES. The slot data lives in a constant
+ *        buffer above the API slot count, which no XSSetConstantBuffers of the shell can reach (BD-593).
  *
  * WDK-free by construction. DXVK's util_gdi.h declares private extern-C D3DKMT prototypes that collide with
  * the WDK's in one translation unit, so nothing here needs d3d10umddi.h or a DXVK header: windows.h, the SDK's
@@ -146,7 +149,7 @@
 #include <vulkan/vulkan.h>
 
 #define BC250_DXVK_ENGINE_ABI_MAJOR 1u
-#define BC250_DXVK_ENGINE_ABI_MINOR 10u
+#define BC250_DXVK_ENGINE_ABI_MINOR 11u
 #define BC250_DXVK_ENGINE_ABI_VERSION ((BC250_DXVK_ENGINE_ABI_MAJOR << 16) | BC250_DXVK_ENGINE_ABI_MINOR)
 
 /* The Vulkan objects the shell owns (E1). */
@@ -596,6 +599,47 @@ IBc250DxvkDevice7 : public IBc250DxvkDevice6 {
     virtual HRESULT STDMETHODCALLTYPE CreateBufferFromVkBuffer(const D3D11_BUFFER_DESC *desc,
                                                                const VkBufferCreateInfo *info, VkBuffer buffer,
                                                                ID3D11Buffer **object) = 0;
+};
+
+/* ABI 1.11 (BD-593): the data of one class instance of an interface implementation, as the runtime resolved it.
+ * These are the fields of D3D11DDIARG_POINTERDATA, one field per member and not its bit field, because the engine
+ * packs them in another order: the shell reads the runtime's structure and fills this one field by field.
+ * The values are the runtime's and the engine passes them through unchanged, so the unit of CbOffset is whatever
+ * the shader's own code expects (d3d10umddi.h calls it an offset in bytes and gives it 12 bits). */
+typedef struct BC250_DXVK_POINTER_DATA {
+    UINT32 CbOffset;    /* D3D11DDIARG_POINTERDATA::uCBOffset */
+    UINT32 CbId;        /* D3D11DDIARG_POINTERDATA::uCBID */
+    UINT32 BaseSampler; /* D3D11DDIARG_POINTERDATA::uBaseSamp */
+    UINT32 BaseTexture; /* D3D11DDIARG_POINTERDATA::uBaseTex */
+} BC250_DXVK_POINTER_DATA;
+
+/* ABI 1.11 (BD-593). The same object as IBc250DxvkDevice; QueryInterface on it, E_NOINTERFACE from an older engine.
+ *
+ * A shader of shader model 5.0 can declare interfaces (dcl_interface) and call through them (fcall). The code reads
+ * the data of each interface slot from a constant buffer that the engine owns, one the shell cannot reach: it sits
+ * above D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, so XSSetConstantBuffers cannot bind it. The shell has no
+ * ID3D11ClassInstance either: the runtime gives the DDI the resolved function table identifiers and pointer data,
+ * and never the IFCE chunk that ID3D11ClassLinkage would need. This method is therefore the only way for the shell
+ * to serve PFND3D11DDI_SETSHADER_WITH_IFACES, and it does the whole entry: it sets the shader of the stage and the
+ * data of its interface slots together, as one DDI call. */
+MIDL_INTERFACE("5c0a4e7a-bd59-4f31-9c0d-7a3f1e6b2d84")
+IBc250DxvkDevice8 : public IBc250DxvkDevice7 {
+    /* Sets the shader of one stage together with the data of its interface slots. riid names the stage interface
+     * (ID3D11VertexShader, ID3D11HullShader, ID3D11DomainShader, ID3D11GeometryShader, ID3D11PixelShader or
+     * ID3D11ComputeShader), as in CreateShader; shader is the object CreateShader returned for that stage, or NULL
+     * to unbind the stage. count is the number of interface slots the runtime assigns, functionTables holds one
+     * function table identifier for each (the pIfaces array of the DDI entry) and pointerData the data of each
+     * slot. count 0 binds the shader alone and clears every slot, which is what XSSetShader does.
+     *
+     * E_INVALIDARG when riid names no stage, when count is not 0 and either array is NULL, or when count is above
+     * the number of slots the engine keeps. The call changes nothing when it fails. It reports no device loss:
+     * a shader that this engine cannot serve is not a lost device. */
+    virtual HRESULT STDMETHODCALLTYPE SetShaderWithIfaces(REFIID riid, IUnknown *shader, UINT32 count,
+                                                          const UINT32 *functionTables,
+                                                          const BC250_DXVK_POINTER_DATA *pointerData) = 0;
+
+    /* The number of interface slots the engine keeps for one stage, which is the largest count above. */
+    virtual UINT32 STDMETHODCALLTYPE GetMaxIfaceSlots() = 0;
 };
 
 struct BC250_DXVK_ENGINE_FUNCS {

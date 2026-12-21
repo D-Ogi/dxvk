@@ -338,12 +338,20 @@ namespace dxvk {
     static constexpr uint32_t MaxInstances = 256u;
 
     uint32_t instanceCount = 0u;
+
+    /* Set by the API path (SetClassInstances) only. The DDI path has no class
+     * instance objects: the runtime resolves them and hands the driver the
+     * function table identifiers and the pointer data. */
     std::array<Com<D3D11ClassInstance, false>, MaxInstances> instances;
+
+    /* What the shader reads, for either path. */
+    std::array<D3D11InstanceData, MaxInstances> data;
 
     void reset() {
       for (uint32_t i = 0u; i < instanceCount; i++)
         instances[i] = nullptr;
 
+      data = { };
       instanceCount = 0u;
     }
   };

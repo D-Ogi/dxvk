@@ -6052,26 +6052,110 @@ namespace dxvk {
     if (!pShader)
       NumClassInstances = 0u;
 
-    // Assign class instances for state tracking and populate
-    // constant buffer containing class instance data */
-    for (uint32_t i = 0u; i < NumClassInstances && i < D3D11ClassInstanceState::MaxInstances; i++)
+    NumClassInstances = std::min(NumClassInstances,
+      uint32_t(D3D11ClassInstanceState::MaxInstances));
+
+    // Assign class instances for state tracking
+    for (uint32_t i = 0u; i < NumClassInstances; i++)
       state.instances[i] = static_cast<D3D11ClassInstance*>(ppClassInstances[i]);
 
     // Unset previously bound class instances, if any
     for (uint32_t i = NumClassInstances; i < state.instanceCount; i++)
       state.instances[i] = nullptr;
 
+    // Encode the data the shader reads. The shader indexes every slot of the
+    // buffer, not only the assigned ones, so fill all of them.
+    for (uint32_t i = 0u; i < D3D11ClassInstanceState::MaxInstances; i++) {
+      state.data[i] = pShader
+        ? pShader->GetClassInstanceData(i, state.instances[i].ptr())
+        : D3D11InstanceData();
+    }
+
+    state.instanceCount = NumClassInstances;
+
+    BindInstanceData<ShaderStage>();
+  }
+
+
+  template<typename ContextType>
+  void D3D11CommonContext<ContextType>::SetShaderIfacesForStage(
+          D3D11ShaderType                   ShaderStage,
+          UINT                              NumIfaces,
+    const UINT*                             pFunctionTables,
+    const D3D11PointerData*                 pPointerData) {
+    D3D10DeviceLock lock = LockContext();
+
+    switch (ShaderStage) {
+      case D3D11ShaderType::eVertex:
+        SetShaderIfaces<D3D11ShaderType::eVertex>(NumIfaces, pFunctionTables, pPointerData);
+        break;
+
+      case D3D11ShaderType::eHull:
+        SetShaderIfaces<D3D11ShaderType::eHull>(NumIfaces, pFunctionTables, pPointerData);
+        break;
+
+      case D3D11ShaderType::eDomain:
+        SetShaderIfaces<D3D11ShaderType::eDomain>(NumIfaces, pFunctionTables, pPointerData);
+        break;
+
+      case D3D11ShaderType::eGeometry:
+        SetShaderIfaces<D3D11ShaderType::eGeometry>(NumIfaces, pFunctionTables, pPointerData);
+        break;
+
+      case D3D11ShaderType::ePixel:
+        SetShaderIfaces<D3D11ShaderType::ePixel>(NumIfaces, pFunctionTables, pPointerData);
+        break;
+
+      case D3D11ShaderType::eCompute:
+        SetShaderIfaces<D3D11ShaderType::eCompute>(NumIfaces, pFunctionTables, pPointerData);
+        break;
+    }
+  }
+
+
+  template<typename ContextType>
+  template<D3D11ShaderType ShaderStage>
+  void D3D11CommonContext<ContextType>::SetShaderIfaces(
+          UINT                              NumIfaces,
+    const UINT*                             pFunctionTables,
+    const D3D11PointerData*                 pPointerData) {
+    auto& state = m_state.instances[ShaderStage];
+
+    if (likely(!NumIfaces) && likely(!state.instanceCount))
+      return;
+
+    NumIfaces = std::min(NumIfaces, uint32_t(D3D11ClassInstanceState::MaxInstances));
+
+    // The DDI path owns no class instance objects. Drop any the API path left,
+    // so that GetClassInstances does not report instances this path never got.
+    for (uint32_t i = 0u; i < state.instanceCount; i++)
+      state.instances[i] = nullptr;
+
+    state.data = { };
+
+    for (uint32_t i = 0u; i < NumIfaces; i++)
+      state.data[i] = EncodeInstanceData(pFunctionTables[i], pPointerData[i]);
+
+    state.instanceCount = NumIfaces;
+
+    BindInstanceData<ShaderStage>();
+  }
+
+
+  template<typename ContextType>
+  template<D3D11ShaderType ShaderStage>
+  void D3D11CommonContext<ContextType>::BindInstanceData() {
+    const auto& state = m_state.instances[ShaderStage];
+
     uint32_t slotId = D3D11ShaderResourceMapping::computeCbvBinding(ShaderStage,
       D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 1u);
 
-    if (NumClassInstances) {
+    if (state.instanceCount) {
       auto buffer = AllocInstanceDataBuffer(ShaderStage);
       auto slice = buffer->allocateStorage();
 
-      auto data = reinterpret_cast<D3D11InstanceData*>(slice->mapPtr());
-
-      for (uint32_t i = 0u; i < D3D11ClassInstanceState::MaxInstances; i++)
-        data[i] = pShader->GetClassInstanceData(i, state.instances[i].ptr());
+      std::memcpy(slice->mapPtr(), state.data.data(),
+        state.data.size() * sizeof(D3D11InstanceData));
 
       EmitCs([
         cSlotId = slotId,

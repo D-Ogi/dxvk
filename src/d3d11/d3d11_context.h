@@ -562,6 +562,29 @@ namespace dxvk {
             UINT                              NumBuffers,
             ID3D11Buffer* const*              ppConstantBuffers);
 
+    /**
+     * \brief Sets the interface slot data of one shader stage
+     *
+     * For a driver that reaches this engine through the Direct3D 11 DDI. That
+     * path has no class instance objects: the runtime resolves them and gives
+     * the driver the function table identifiers and the pointer data. The
+     * caller sets the shader of the stage itself, before this call.
+     * \param [in] ShaderStage Shader stage to set the slots of
+     * \param [in] NumIfaces Number of interface slots, at most MaxIfaceSlots
+     * \param [in] pFunctionTables One function table identifier per slot
+     * \param [in] pPointerData The resolved data of each slot
+     */
+    void SetShaderIfacesForStage(
+            D3D11ShaderType                   ShaderStage,
+            UINT                              NumIfaces,
+      const UINT*                             pFunctionTables,
+      const D3D11PointerData*                 pPointerData);
+
+    /** Number of interface slots this context keeps for one stage. */
+    static constexpr UINT MaxIfaceSlots() {
+      return D3D11ClassInstanceState::MaxInstances;
+    }
+
     void STDMETHODCALLTYPE CSSetConstantBuffers1(
             UINT                              StartSlot,
             UINT                              NumBuffers,
@@ -1181,6 +1204,15 @@ namespace dxvk {
       const D3D11CommonShader*                pShader,
             ID3D11ClassInstance* const*       ppClassInstances,
             UINT                              NumClassInstances);
+
+    template<D3D11ShaderType ShaderStage>
+    void SetShaderIfaces(
+            UINT                              NumIfaces,
+      const UINT*                             pFunctionTables,
+      const D3D11PointerData*                 pPointerData);
+
+    template<D3D11ShaderType ShaderStage>
+    void BindInstanceData();
 
     template<D3D11ShaderType ShaderStage>
     void GetClassInstances(

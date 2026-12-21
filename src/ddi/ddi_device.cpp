@@ -85,7 +85,8 @@ namespace dxvk::ddi {
      || riid == __uuidof(IBc250DxvkDevice4)
      || riid == __uuidof(IBc250DxvkDevice5)
      || riid == __uuidof(IBc250DxvkDevice6)
-     || riid == __uuidof(IBc250DxvkDevice7)) {
+     || riid == __uuidof(IBc250DxvkDevice7)
+     || riid == __uuidof(IBc250DxvkDevice8)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -703,6 +704,87 @@ namespace dxvk::ddi {
       Logger::err(e.message());
       return GetErrorResult(e, E_INVALIDARG);
     }
+  }
+
+
+  HRESULT STDMETHODCALLTYPE Bc250DxvkDevice::SetShaderWithIfaces(
+          REFIID                            riid,
+          IUnknown*                         pShader,
+          UINT32                            Count,
+    const UINT32*                           pFunctionTables,
+    const BC250_DXVK_POINTER_DATA*          pPointerData) {
+    if (Count && (!pFunctionTables || !pPointerData))
+      return E_INVALIDARG;
+
+    if (Count > GetMaxIfaceSlots())
+      return E_INVALIDARG;
+
+    D3D11ShaderType stage = D3D11ShaderType::eVertex;
+
+    if (riid == __uuidof(ID3D11VertexShader))        stage = D3D11ShaderType::eVertex;
+    else if (riid == __uuidof(ID3D11HullShader))     stage = D3D11ShaderType::eHull;
+    else if (riid == __uuidof(ID3D11DomainShader))   stage = D3D11ShaderType::eDomain;
+    else if (riid == __uuidof(ID3D11GeometryShader)) stage = D3D11ShaderType::eGeometry;
+    else if (riid == __uuidof(ID3D11PixelShader))    stage = D3D11ShaderType::ePixel;
+    else if (riid == __uuidof(ID3D11ComputeShader))  stage = D3D11ShaderType::eCompute;
+    else return E_INVALIDARG;
+
+    // The field order of the packed dword is not the one of the runtime's
+    // structure, so each field travels on its own (bc250_dxvk_engine.h).
+    std::vector<D3D11PointerData> pointerData(Count);
+
+    for (uint32_t i = 0u; i < Count; i++) {
+      pointerData[i].cbOffset    = pPointerData[i].CbOffset;
+      pointerData[i].cbId        = pPointerData[i].CbId;
+      pointerData[i].baseSampler = pPointerData[i].BaseSampler;
+      pointerData[i].baseTexture = pPointerData[i].BaseTexture;
+    }
+
+    // The shader object comes in as IUnknown, so ask it for the stage
+    // interface rather than casting down to it. A shader of another stage
+    // answers E_NOINTERFACE and changes nothing.
+    Com<ID3D11DeviceChild> shader;
+
+    if (pShader && FAILED(pShader->QueryInterface(riid,
+        reinterpret_cast<void**>(&shader))))
+      return E_INVALIDARG;
+
+    // Set the shader first: every XSSetShader clears the interface slots of
+    // its stage, so the slot data has to follow it.
+    switch (stage) {
+      case D3D11ShaderType::eVertex:
+        m_context->VSSetShader(static_cast<ID3D11VertexShader*>(shader.ptr()), nullptr, 0u);
+        break;
+
+      case D3D11ShaderType::eHull:
+        m_context->HSSetShader(static_cast<ID3D11HullShader*>(shader.ptr()), nullptr, 0u);
+        break;
+
+      case D3D11ShaderType::eDomain:
+        m_context->DSSetShader(static_cast<ID3D11DomainShader*>(shader.ptr()), nullptr, 0u);
+        break;
+
+      case D3D11ShaderType::eGeometry:
+        m_context->GSSetShader(static_cast<ID3D11GeometryShader*>(shader.ptr()), nullptr, 0u);
+        break;
+
+      case D3D11ShaderType::ePixel:
+        m_context->PSSetShader(static_cast<ID3D11PixelShader*>(shader.ptr()), nullptr, 0u);
+        break;
+
+      case D3D11ShaderType::eCompute:
+        m_context->CSSetShader(static_cast<ID3D11ComputeShader*>(shader.ptr()), nullptr, 0u);
+        break;
+    }
+
+    m_context->SetShaderIfacesForStage(stage, Count,
+      pFunctionTables, pointerData.data());
+    return S_OK;
+  }
+
+
+  UINT32 STDMETHODCALLTYPE Bc250DxvkDevice::GetMaxIfaceSlots() {
+    return D3D11ImmediateContext::MaxIfaceSlots();
   }
 
 

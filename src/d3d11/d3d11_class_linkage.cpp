@@ -15,6 +15,38 @@ namespace dxvk {
   }
 
 
+  static_assert(D3D11InstanceData::DefaultFunctionTable
+             == dxbc_spv::dxbc::InstanceData::DefaultFunctionTable,
+    "D3D11InstanceData::DefaultFunctionTable must match the dxbc-spirv value");
+
+
+  D3D11InstanceData EncodeInstanceData(
+          uint32_t                    FunctionTable,
+    const D3D11PointerData&           PointerData) {
+    dxbc_spv::dxbc::InstanceData instanceInfo(PointerData.cbId,
+      PointerData.cbOffset, PointerData.baseTexture, PointerData.baseSampler,
+      FunctionTable);
+
+    D3D11InstanceData result = { };
+    result.data = instanceInfo.data;
+    result.functionTable = instanceInfo.functionTable;
+    return result;
+  }
+
+
+  void SetInterfaceBindingMask(
+          D3D11BindingMask&           Mask) {
+    for (uint32_t i = 0u; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
+      Mask.setCbv(i);
+
+    for (uint32_t i = 0u; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
+      Mask.setSampler(i);
+
+    for (uint32_t i = 0u; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
+      Mask.setSrv(i);
+  }
+
+
   D3D11InstanceData D3D11InterfaceInfo::EncodeInstanceData(
           uint32_t                    SlotId,
           D3D11ClassInstance*         pInstance) const {

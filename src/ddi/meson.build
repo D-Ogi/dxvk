@@ -60,6 +60,19 @@ video_format_test = executable('amdgpu_wddm_dxvk_video_format_test', 'video_form
 )
 test('ddi-video-format-support', video_format_test)
 
+# Host test of the shader model 5.0 class linkage data: the packed interface slot data, the binding
+# mask of a shader that indexes its bindings through an interface, and the interface slot state.
+class_linkage_test = executable('amdgpu_wddm_dxvk_class_linkage_test',
+    d3d11_engine_src + ['class_linkage_test.cpp', 'shader_cache_policy.cpp'],
+    glsl_generator.process(d3d11_engine_shaders),
+  dependencies        : [ lib_gdi32, lib_dxgi, lib_advapi32, lib_shell32, lib_ole32, lib_uuid,
+                          cpp.find_library('psapi'), dxvk_dep, util_dep, dxbc_spirv_dep ],
+  include_directories : dxvk_include_path,
+  link_args           : ddi_cache_identity_link_args,
+  install             : false,
+)
+test('ddi-class-linkage', class_linkage_test)
+
 # Offline positive control: plays the UMD shell against the DLL on any Vulkan 1.3 GPU (engine_test.cpp).
 # It uses only the ABI header, never DXVK internals, so it also checks that the header stands alone.
 executable('amdgpu_wddm_dxvk_engine_test', 'engine_test.cpp',

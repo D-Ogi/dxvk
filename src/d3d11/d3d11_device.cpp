@@ -2157,6 +2157,12 @@ namespace dxvk {
           bindingMask.setUav(index);
         } break;
 
+        case dxbc_spv::dxbc::OpCode::eDclInterface: {
+          // The shader indexes its bindings through the interface slot data, so
+          // the declarations name none of them (d3d11_class_linkage.cpp).
+          SetInterfaceBindingMask(bindingMask);
+        } break;
+
         case dxbc_spv::dxbc::OpCode::eDclInput:
         case dxbc_spv::dxbc::OpCode::eDclInputSgv:
         case dxbc_spv::dxbc::OpCode::eDclInputSiv:

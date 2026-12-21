@@ -47,7 +47,7 @@ namespace dxvk::ddi {
   };
 
 
-  class Bc250DxvkDevice : public ComObject<IBc250DxvkDevice7> {
+  class Bc250DxvkDevice : public ComObject<IBc250DxvkDevice8> {
 
   public:
 
@@ -161,6 +161,15 @@ namespace dxvk::ddi {
       const VkBufferCreateInfo*               pInfo,
             VkBuffer                          Buffer,
             ID3D11Buffer**                    ppBuffer) final;
+
+    HRESULT STDMETHODCALLTYPE SetShaderWithIfaces(
+            REFIID                            riid,
+            IUnknown*                         pShader,
+            UINT32                            Count,
+      const UINT32*                           pFunctionTables,
+      const BC250_DXVK_POINTER_DATA*          pPointerData) final;
+
+    UINT32 STDMETHODCALLTYPE GetMaxIfaceSlots() final;
 
   private:
 
