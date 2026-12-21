@@ -719,6 +719,10 @@ namespace dxvk::ddi {
     if (Count > GetMaxIfaceSlots())
       return E_INVALIDARG;
 
+    // No shader, no interface slots: the same rule SetClassInstances follows.
+    if (!pShader)
+      Count = 0u;
+
     D3D11ShaderType stage = D3D11ShaderType::eVertex;
 
     if (riid == __uuidof(ID3D11VertexShader))        stage = D3D11ShaderType::eVertex;
