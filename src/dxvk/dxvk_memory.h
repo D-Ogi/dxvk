@@ -600,9 +600,12 @@ namespace dxvk {
     /// Memory must be cleared to zero when the allocation
     /// is freed. Only used to work around app bugs.
     ClearOnFree = 6,
+    /// Memory was allocated on a fallback memory type, or
+    /// a dedicated allocation was moved into a regular chunk
+    Fallback    = 7,
     /// bc250 (BD-373): memory of its own because of the offer
     /// rule. Counted in DxvkOfferDedicatedStats.
-    OfferDedicated = 7,
+    OfferDedicated = 8,
   };
 
   using DxvkAllocationFlags = Flags<DxvkAllocationFlag>;
@@ -1166,10 +1169,14 @@ namespace dxvk {
     NoDedicated     = 2,
     /// Do not use device memory. Used to evict resources.
     NoDeviceMemory  = 3,
+    /// Avoid placing the resource in chunk memory if and only if
+    /// the resource prefers dedicated allocations. Used to move
+    /// such resources from a chunk to a dedicated allocation.
+    NoSuballocation = 4u,
     /// bc250 (BD-309): give the resource a VkDeviceMemory of its own and fail
     /// rather than suballocate, so that the memory is one kernel allocation
     /// the driver can offer to the OS.
-    Dedicated       = 4,
+    Dedicated       = 5u,
 
     eFlagEnum
   };
@@ -1543,9 +1550,11 @@ namespace dxvk {
      *
      * Attempts to move an evicted resource back to VRAM.
      * \param [in] resource Resource to relocate
+     * \param [in] mode Allocation modes. Should include \c NoFallback.
      */
     void requestMakeResident(
-            DxvkPagedResource*          resource);
+            DxvkPagedResource*          resource,
+            DxvkAllocationModes         mode);
 
     /**
      * \brief Locks an allocation in place
@@ -1780,6 +1789,8 @@ namespace dxvk {
             high_resolution_clock::time_point currentTime);
 
     bool enableDefrag() const;
+
+    static bool nextChainIsSharedResource(const void* next);
 
   };
   
