@@ -195,8 +195,32 @@ namespace dxvk {
     } catch (const DxvkError& e) {
       Logger::err("Exception executing CS chunk inline!");
       Logger::err(e.message());
+
+      // Neither this chunk nor any chunk deferred behind it will execute,
+      // but their sequence numbers were handed out already. Advance the
+      // counters so that nothing waits for a chunk that is gone. The
+      // entries keep their order, so the counters do not go backwards.
+      if (seq)
+        getCounter(queue).store(seq);
+
+      for (const auto& entry : m_inlineDeferred) {
+        if (entry.second.seq)
+          getCounter(entry.first).store(entry.second.seq);
+      }
+
+      // Release the chunk as the path without an exception does, so that
+      // the caller does not hold on to the resources it references.
+      chunk = DxvkCsChunkRef();
+
       m_inlineDeferred.clear();
       m_device->setDeferredError(DxvkDeferredError::Failed);
+    } catch (...) {
+      // An exception that this function does not handle must not leave the
+      // thread marked as busy: every later chunk would be deferred behind a
+      // chunk that has already finished, and none of them would ever run.
+      m_inlineDeferred.clear();
+      m_inlineBusy = false;
+      throw;
     }
 
     m_inlineBusy = false;
@@ -258,7 +282,8 @@ namespace dxvk {
       std::unique_lock<dxvk::mutex> lock(m_counterMutex);
 
       m_condOnSync.wait(lock, [this, queue, timeline] {
-        return getCounter(queue).load() >= timeline;
+        return getCounter(queue).load() >= timeline
+            || m_stopped.load();
       });
     }
   }
@@ -284,7 +309,8 @@ namespace dxvk {
 
       { std::unique_lock<dxvk::mutex> lock(m_counterMutex);
         m_condOnSync.wait(lock, [this, seq] {
-          return m_seqOrdered.load() >= seq;
+          return m_seqOrdered.load() >= seq
+              || m_stopped.load();
         });
       }
 
@@ -379,6 +405,16 @@ namespace dxvk {
       Logger::err("Exception on CS thread!");
       Logger::err(e.message());
       m_device->setDeferredError(DxvkDeferredError::Failed);
+
+      // The thread executes no further chunk, so the sequence counters
+      // will not advance again. Mark the thread as stopped and wake every
+      // waiter, or synchronization would wait for a chunk that can no
+      // longer execute. The waiters see the error on their next API call.
+      { std::lock_guard<dxvk::mutex> lock(m_counterMutex);
+        m_stopped.store(true);
+      }
+
+      m_condOnSync.notify_all();
     }
   }
   
