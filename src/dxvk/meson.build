@@ -111,6 +111,19 @@ dxvk_dep = declare_dependency(
   include_directories : [ dxvk_include_path ],
 )
 
+# Host test of the exception safety of the CS chunk: a command whose exec throws must be
+# destroyed exactly once, and the chunk must stay consistent for the reset that follows.
+# It drives the chunk of the engine itself; it creates no device, and its commands never
+# touch the context pointer, so it needs no Vulkan implementation and no GPU.
+dxvk_cs_test = executable('dxvk_cs_test', 'dxvk_cs_test.cpp',
+  dependencies        : [ dxvk_dep, dxbc_spirv_dep, vkcommon_dep, lib_gdi32, lib_dxgi,
+                          lib_advapi32, lib_shell32, lib_ole32, lib_uuid,
+                          cpp.find_library('psapi') ] + dxvk_extra_deps,
+  include_directories : [ dxvk_include_path ],
+  install : false,
+)
+test('dxvk-cs-chunk-exception', dxvk_cs_test)
+
 dxvk_image_min_lod_test = executable('dxvk_image_min_lod_test', 'dxvk_image_min_lod_test.cpp',
   install : false,
 )

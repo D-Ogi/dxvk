@@ -1,7 +1,26 @@
 #include "dxvk_cs.h"
 
 namespace dxvk {
-  
+
+  namespace {
+
+    /**
+     * \brief Scoped command destructor
+     *
+     * Destroys a command when the scope ends. A command that throws
+     * from \c exec is destroyed in the same way as one that returns,
+     * so that each command is destroyed exactly once.
+     */
+    struct DxvkCsCmdGuard {
+      DxvkCsCmd* cmd;
+
+      ~DxvkCsCmdGuard() {
+        cmd->~DxvkCsCmd();
+      }
+    };
+
+  }
+
   DxvkCsChunk::DxvkCsChunk() {
     
   }
@@ -21,17 +40,30 @@ namespace dxvk {
     auto cmd = m_head;
     
     if (m_flags.test(DxvkCsChunkFlag::SingleUse)) {
-      m_commandOffset = 0;
-      
       while (cmd != nullptr) {
         auto next = cmd->next();
-        cmd->exec(ctx);
-        cmd->~DxvkCsCmd();
+
+        // Unlink the command before it runs, and destroy it in any case.
+        // If exec throws, the chunk keeps only the commands that have not
+        // run yet, so that a later reset destroys each of them exactly
+        // once. The command offset stays as it is for the same reason:
+        // those commands still use their storage in the chunk.
+        m_head = next;
+
+        if (!next)
+          m_next = &m_head;
+
+        { DxvkCsCmdGuard guard = { cmd };
+          cmd->exec(ctx);
+        }
+
         cmd = next;
       }
 
       m_head = nullptr;
       m_next = &m_head;
+
+      m_commandOffset = 0;
     } else {
       while (cmd != nullptr) {
         cmd->exec(ctx);
