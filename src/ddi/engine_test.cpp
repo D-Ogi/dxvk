@@ -1077,6 +1077,15 @@ namespace {
       o.value = float4(i[0].col * 2.0f + 1.0f, i[0].pos.x + 5.0f);
       second.Append(o);
     }
+
+    // The position is on stream 1, in the register that stream 0 has for its own value
+    [maxvertexcount(2)]
+    void gsPositionOnStream1(point VsOut i[1], inout PointStream<Second> first, inout PointStream<VsOut> second) {
+      Second o;
+      o.value = float4(i[0].col * 2.0f + 1.0f, i[0].pos.x + 5.0f);
+      first.Append(o);
+      second.Append(i[0]);
+    }
   )";
 
   // ---- CPU-bound draw benchmark (--bench) ---------------------------------------------------------
@@ -6630,6 +6639,13 @@ int main(int argc, char** argv) {
     CheckHr(engine->CreateShader(&noCodeDesc, IID_PPV_ARGS(&soNoCode)), "CreateShader (stream output, no code)");
     CheckHr(engine->CreateShader(&vsCodeDesc, IID_PPV_ARGS(&soVsCode)), "CreateShader (stream output, VS code)");
     CheckHr(engine->CreateShader(&rastDesc, IID_PPV_ARGS(&soRast)), "CreateShader (stream output, rasterized stream 0)");
+
+    // Without a rasterized stream, the runtime gives a program with an empty output signature (BD-593)
+    BC250_DXVK_SHADER_DESC vsNoOutputsDesc = vsCodeDesc;
+    vsNoOutputsDesc.Output = { };
+    Microsoft::WRL::ComPtr<ID3D11GeometryShader> soVsNoOutputs;
+    CheckHr(engine->CreateShader(&vsNoOutputsDesc, IID_PPV_ARGS(&soVsNoOutputs)),
+      "CreateShader (stream output, VS code, empty output signature)");
     Check(engine->CreateShader(&psCodeDesc, IID_PPV_ARGS(&soPsCode)) == E_INVALIDARG,
       "CreateShader rejects stream output with pixel shader code");
 
@@ -6703,6 +6719,8 @@ int main(int argc, char** argv) {
         "stream output without code captures position, the hole and colour.yz of each point");
       Check(capture(soVsCode.Get(), D3D11_PRIMITIVE_TOPOLOGY_POINTLIST, "VS code") == 3u,
         "stream output with the VS code captures the same records");
+      Check(soVsNoOutputs && capture(soVsNoOutputs.Get(), D3D11_PRIMITIVE_TOPOLOGY_POINTLIST, "VS code, no outputs") == 3u,
+        "stream output with the VS code and an empty output signature captures the same records");
 
       // Without a geometry program, stream output receives whole primitives, strips expanded to lists, and
       // writes only primitives that fit: the three-record target takes one line of a strip, not two.
@@ -6942,6 +6960,42 @@ int main(int argc, char** argv) {
         "CreateShader (gs_5_0 stream output on streams 0 and 1, signature streams 0)");
     }
 
+    // The runtime leaves the outputs of the streams that do not go to the rasterizer out of the signature. With
+    // D3D11_SO_NO_RASTERIZED_STREAM the signature is empty (BD-593: read at the DDI entry in HLK WGF11Interfaces),
+    // and the program still declares each output that the stream output declaration names.
+    Microsoft::WRL::ComPtr<ID3D11GeometryShader> gsNoOutputs, gsOneStream[2];
+
+    if (ready) {
+      BC250_DXVK_SHADER_DESC desc = MakeDesc(gsDdi);
+      desc.StreamOutput = &decl;
+      desc.Output = { };
+      ready = CheckHr(engine->CreateShader(&desc, IID_PPV_ARGS(&gsNoOutputs)),
+        "CreateShader (gs_5_0 stream output, empty output signature)");
+    }
+
+    // The outputs of the rasterized stream only. The entries of stream 1 name their stream, as a runtime that fills
+    // D3D11_1DDIARG_SIGNATURE_ENTRY2 gives them.
+    for (UINT s = 0u; ready && s < 2u; s++) {
+      std::vector<BC250_DXVK_SIGNATURE_ENTRY> outputs;
+
+      for (size_t i = 0u; i < gsDdi.output.size(); i++) {
+        if (gsDdi.outputStreams[i] == s) {
+          outputs.push_back(gsDdi.output[i]);
+          outputs.back().Stream = BYTE(s);
+        }
+      }
+
+      BC250_DXVK_STREAM_OUTPUT rasterized = decl;
+      rasterized.RasterizedStream = s;
+
+      BC250_DXVK_SHADER_DESC desc = MakeDesc(gsDdi);
+      desc.StreamOutput = &rasterized;
+      desc.Output = { outputs.data(), UINT(outputs.size()) };
+      ready = CheckHr(engine->CreateShader(&desc, IID_PPV_ARGS(&gsOneStream[s])), s
+        ? "CreateShader (gs_5_0 stream output, output signature of stream 1 only)"
+        : "CreateShader (gs_5_0 stream output, output signature of stream 0 only)");
+    }
+
     Microsoft::WRL::ComPtr<ID3D11Buffer> targets[2], reads[2];
 
     for (UINT s = 0u; ready && s < 2u; s++) {
@@ -7027,10 +7081,48 @@ int main(int argc, char** argv) {
       Check(match[0] && match[1], "control: both streams of the fxc container capture their records");
     }
 
+    for (UINT s = 0u; ready && s < 2u; s++) {
+      Microsoft::WRL::ComPtr<ID3D11GeometryShader> rasterized;
+      std::string what = "control, stream " + std::to_string(s) + " rasterized";
+
+      if (CheckHr(d3d->CreateGeometryShaderWithStreamOutput(gsDdi.blob->GetBufferPointer(), gsDdi.blob->GetBufferSize(),
+          apiEntries, 3u, strides, 2u, s, nullptr, &rasterized), what.c_str())) {
+        auto match = captureStreams(rasterized.Get(), what.c_str());
+        Check(match[0] && match[1], (what + ": both streams capture their records").c_str());
+      }
+    }
+
+    // The same records from a program that has the position on stream 1. The slots keep their contents.
+    const D3D11_SO_DECLARATION_ENTRY positionEntries[] = {
+      { 0u, "BLARG",       2u, 0u, 4u, 1u },
+      { 1u, "SV_Position", 0u, 0u, 4u, 0u },
+      { 1u, "QUUX",        7u, 0u, 3u, 0u },
+    };
+
+    DdiShader positionDdi;
+    Microsoft::WRL::ComPtr<ID3D11GeometryShader> positionOnStream1;
+
+    if (ready && CompileDdi(g_streamsHlsl, "gsPositionOnStream1", "gs_5_0", &positionDdi)
+     && CheckHr(d3d->CreateGeometryShaderWithStreamOutput(positionDdi.blob->GetBufferPointer(),
+        positionDdi.blob->GetBufferSize(), positionEntries, 3u, strides, 2u, D3D11_SO_NO_RASTERIZED_STREAM, nullptr,
+        &positionOnStream1), "CreateGeometryShaderWithStreamOutput (control, position on stream 1)")) {
+      auto match = captureStreams(positionOnStream1.Get(), "control, position on stream 1");
+      Check(match[0] && match[1], "control, position on stream 1: both streams capture their records");
+    }
+
     if (ready) {
       auto match = captureStreams(gs.Get(), "DDI");
       Check(match[0], "stream 0 of the gs_5_0 program captures the position and colour of each point");
       Check(match[1], "stream 1 captures its own value from the reused register");
+
+      match = captureStreams(gsNoOutputs.Get(), "DDI, empty output signature");
+      Check(match[0] && match[1], "both streams capture their records when the runtime gives no output signature");
+
+      match = captureStreams(gsOneStream[0].Get(), "DDI, outputs of stream 0 only");
+      Check(match[0] && match[1], "both streams capture their records when the signature has only stream 0");
+
+      match = captureStreams(gsOneStream[1].Get(), "DDI, outputs of stream 1 only");
+      Check(match[0] && match[1], "both streams capture their records when the signature has only stream 1");
     }
   }
 
