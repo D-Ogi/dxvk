@@ -1,3 +1,5 @@
+// Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
+
 #include "dxvk_device.h"
 #include "dxvk_instance.h"
 #include "dxvk_shader_cache.h"

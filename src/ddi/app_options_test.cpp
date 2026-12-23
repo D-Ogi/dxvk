@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Host test of Bc250DxvkEngineGetAppOptions (bc250_dxvk_engine.h, ABI 1.5) of amdgpu_wddm_dxvk.dll. No GPU and no
 // Vulkan: the export reads DXVK's configuration only. It uses the ABI header alone, like engine_test.cpp.
 //

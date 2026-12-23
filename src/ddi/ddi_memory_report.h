@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #pragma once
 
 // Engine side of IBc250DxvkDevice6 (ABI 1.8, BD-373): the kernel allocation of each tracked engine resource, for

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """amdgpu-wddm: build and run the host test of the machine profile file (config_profile_test.cpp).
 
     python src/util/config/config_profile_test.py --clang-cl <clang-cl.exe> [--work <empty work dir>]

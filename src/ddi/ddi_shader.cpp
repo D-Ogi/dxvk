@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // DXBC containers for DDI shaders.
 //
 // The runtime hands the driver the tokenized program (the SHEX/SHDR payload) and signatures that carry only

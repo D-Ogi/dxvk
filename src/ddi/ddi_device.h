@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #pragma once
 
 // Engine side of bc250_dxvk_engine.h: the IBc250DxvkDevice object around DXVK's D3D11 device. This translation

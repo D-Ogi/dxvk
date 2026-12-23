@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # D3D11 shader IR cache
 
 The hosted engine enables its persistent IR cache by default in release and lab builds.

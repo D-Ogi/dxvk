@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // PROVENANCE: DXVK fork D-Ogi/dxvk, MIT.
 //
 // Host test of the colour transform of the video processor blit (src/d3d11/d3d11_video_csc.h).

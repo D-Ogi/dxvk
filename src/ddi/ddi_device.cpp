@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 #include "ddi_device.h"
 
 #include "../d3d11/d3d11_buffer.h"

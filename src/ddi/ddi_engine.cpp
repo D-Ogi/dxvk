@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // amdgpu_wddm_dxvk.dll entry point: the engine functions of bc250_dxvk_engine.h.
 
 #include <algorithm>
