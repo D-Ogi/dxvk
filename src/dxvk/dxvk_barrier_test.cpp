@@ -82,7 +82,10 @@ namespace {
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 
-      batch.addImageBarrier(barrier);
+      bool keep = dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, barrier.srcAccessMask);
+      check(keep, "shared shader write (SHADER_WRITE): shouldKeepImageBarrier returns true");
+
+      batch.addImageBarrier(barrier, keep);
 
       const auto& imgBarriers = batch.imageBarriers();
       check(imgBarriers.size() == 1u,
@@ -96,6 +99,10 @@ namespace {
         check((imgBarriers[0].srcAccessMask & VK_ACCESS_2_SHADER_WRITE_BIT) != 0u,
           "shared shader write (SHADER_WRITE): keeps shader write srcAccessMask");
       }
+      check(batch.memoryBarrier().srcAccessMask == 0u
+         && batch.memoryBarrier().srcStageMask == 0u
+         && batch.memoryBarrier().dstStageMask == 0u,
+        "shared shader write (SHADER_WRITE): not collapsed into memory barrier");
     }
 
     { dxvk::DxvkBarrierBatch batch(dxvk::DxvkCmdBuffer::ExecBuffer);
@@ -108,7 +115,10 @@ namespace {
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 
-      batch.addImageBarrier(barrier);
+      bool keep = dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, barrier.srcAccessMask);
+      check(keep, "shared shader write (SHADER_STORAGE_WRITE): shouldKeepImageBarrier returns true");
+
+      batch.addImageBarrier(barrier, keep);
 
       const auto& imgBarriers = batch.imageBarriers();
       check(imgBarriers.size() == 1u,
@@ -122,6 +132,10 @@ namespace {
         check((imgBarriers[0].srcAccessMask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) != 0u,
           "shared shader write (SHADER_STORAGE_WRITE): keeps storage write srcAccessMask");
       }
+      check(batch.memoryBarrier().srcAccessMask == 0u
+         && batch.memoryBarrier().srcStageMask == 0u
+         && batch.memoryBarrier().dstStageMask == 0u,
+        "shared shader write (SHADER_STORAGE_WRITE): not collapsed into memory barrier");
     }
   }
 
@@ -142,7 +156,10 @@ namespace {
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
       VK_ACCESS_2_SHADER_WRITE_BIT);
 
-    batch.addImageBarrier(barrier);
+    bool keep = dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, barrier.srcAccessMask);
+    check(!keep, "shared read-only SRV: shouldKeepImageBarrier returns false");
+
+    batch.addImageBarrier(barrier, keep);
 
     check(batch.imageBarriers().empty(),
       "shared read-only SRV: collapses to global memory barrier");
@@ -166,7 +183,10 @@ namespace {
       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 
-    batch.addImageBarrier(barrier);
+    bool keep = dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(false, barrier.srcAccessMask);
+    check(!keep, "private shader write: shouldKeepImageBarrier returns false");
+
+    batch.addImageBarrier(barrier, keep);
 
     check(batch.imageBarriers().empty(),
       "private shader write: collapses to global memory barrier");
@@ -190,7 +210,10 @@ namespace {
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
       VK_ACCESS_2_SHADER_WRITE_BIT);
 
-    batch.addImageBarrier(barrier);
+    bool keep = dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(false, barrier.srcAccessMask);
+    check(!keep, "layout transition: shouldKeepImageBarrier returns false");
+
+    batch.addImageBarrier(barrier, keep);
 
     const auto& imgBarriers = batch.imageBarriers();
     check(imgBarriers.size() == 1u,
@@ -204,6 +227,87 @@ namespace {
     }
   }
 
+
+  // Case 5 (region write path): verify shouldKeepImageBarrier policy for
+  // accessImageRegion inputs and explicit subresource range preservation.
+  void testRegionWritePolicy() {
+    check(dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, VK_ACCESS_2_SHADER_WRITE_BIT),
+      "region policy: shared + SHADER_WRITE -> true");
+    check(dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+      "region policy: shared + SHADER_STORAGE_WRITE -> true");
+    check(dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(
+        true, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT),
+      "region policy: shared + SHADER_READ|SHADER_WRITE -> true");
+    check(!dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(false, VK_ACCESS_2_SHADER_WRITE_BIT),
+      "region policy: private + SHADER_WRITE -> false");
+    check(!dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(false, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+      "region policy: private + SHADER_STORAGE_WRITE -> false");
+    check(!dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, VK_ACCESS_2_SHADER_READ_BIT),
+      "region policy: shared + read-only SHADER_READ -> false");
+    check(!dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+      "region policy: shared + TRANSFER_WRITE -> false");
+    check(!dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
+      "region policy: shared + COLOR_ATTACHMENT_WRITE -> false");
+    check(!dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, VK_ACCESS_2_MEMORY_WRITE_BIT),
+      "region policy: shared + MEMORY_WRITE -> false");
+    check(!dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, VK_ACCESS_2_NONE),
+      "region policy: shared + NONE -> false");
+
+    const VkImage fakeImg = makeFakeImageHandle(0xdef00000u);
+    VkImageSubresourceLayers layers = { };
+    layers.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    layers.mipLevel = 2u;
+    layers.baseArrayLayer = 1u;
+    layers.layerCount = 3u;
+
+    dxvk::DxvkBarrierBatch batch(dxvk::DxvkCmdBuffer::ExecBuffer);
+    auto barrier = makeImageBarrier(
+      fakeImg,
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_ACCESS_2_SHADER_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    barrier.subresourceRange = dxvk::vk::makeSubresourceRange(layers);
+
+    bool keep = dxvk::DxvkBarrierBatch::shouldKeepImageBarrier(true, barrier.srcAccessMask);
+    batch.addImageBarrier(barrier, keep);
+
+    const auto& imgBarriers = batch.imageBarriers();
+    check(imgBarriers.size() == 1u,
+      "region write: preserved as image barrier");
+    if (imgBarriers.size() == 1u) {
+      const auto& range = imgBarriers[0].subresourceRange;
+      check(range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT
+         && range.baseMipLevel == 2u
+         && range.levelCount == 1u
+         && range.baseArrayLayer == 1u
+         && range.layerCount == 3u,
+        "region write: preserves subresource range");
+    }
+  }
+
+  // Case 6: addMemoryBarrier preserves 64-bit sync2 shader storage access bits.
+  void testMemoryBarrierPreservesAccess2Bits() {
+    dxvk::DxvkBarrierBatch batch(dxvk::DxvkCmdBuffer::ExecBuffer);
+
+    VkMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+
+    batch.addMemoryBarrier(barrier);
+
+    check((batch.memoryBarrier().srcAccessMask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) != 0u,
+      "memory barrier: preserves VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT in srcAccessMask");
+    check((batch.memoryBarrier().dstAccessMask & VK_ACCESS_2_SHADER_STORAGE_READ_BIT) != 0u,
+      "memory barrier: preserves VK_ACCESS_2_SHADER_STORAGE_READ_BIT in dstAccessMask");
+    check((batch.memoryBarrier().dstAccessMask & VK_ACCESS_2_SHADER_SAMPLED_READ_BIT) != 0u,
+      "memory barrier: preserves VK_ACCESS_2_SHADER_SAMPLED_READ_BIT in dstAccessMask");
+  }
+
 }
 
 
@@ -212,6 +316,8 @@ int main() {
   testSharedImageReadOnlySrvCollapses();
   testPrivateImageShaderWriteCollapses();
   testLayoutTransitionPreserved();
+  testRegionWritePolicy();
+  testMemoryBarrierPreservesAccess2Bits();
 
   std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures ? 1 : 0;

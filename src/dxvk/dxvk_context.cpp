@@ -10468,7 +10468,8 @@ namespace dxvk {
       barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
     }
 
-    batch.addImageBarrier(barrier);
+    batch.addImageBarrier(barrier,
+      DxvkBarrierBatch::shouldKeepImageBarrier(image.info().shared, srcAccess));
 
     if (cmdBuffer == DxvkCmdBuffer::ExecBuffer) {
       bool hasWrite = (srcAccess & vk::AccessWriteMask) || (srcLayout != dstLayout);
@@ -10544,16 +10545,43 @@ namespace dxvk {
       return;
     }
 
-    // No layout transition, just emit a plain memory barrier
+    // No layout transition; preserve an explicit image barrier for shared
+    // image shader writes so the driver can track per-image writes, otherwise
+    // emit a plain memory barrier.
     auto& batch = getBarrierBatch(cmdBuffer);
 
-    VkMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-    barrier.srcStageMask = srcStages;
-    barrier.srcAccessMask = srcAccess;
-    barrier.dstStageMask = dstStages;
-    barrier.dstAccessMask = dstAccess;
+    if (unlikely(DxvkBarrierBatch::shouldKeepImageBarrier(image.info().shared, srcAccess))) {
+      VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+      barrier.srcStageMask = srcStages;
+      barrier.srcAccessMask = srcAccess;
+      barrier.dstStageMask = dstStages;
+      barrier.dstAccessMask = dstAccess;
+      barrier.oldLayout = srcLayout;
+      barrier.newLayout = dstLayout;
+      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.image = image.handle();
+      barrier.subresourceRange = vk::makeSubresourceRange(subresources);
 
-    batch.addMemoryBarrier(barrier);
+      if (barrier.subresourceRange.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+        barrier.subresourceRange.aspectMask = image.formatInfo()->aspectMask;
+
+      // maintenance9 changed semantics for barriers involving 3D images
+      if (image.info().flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) {
+        barrier.subresourceRange.baseArrayLayer = 0u;
+        barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+      }
+
+      batch.addImageBarrier(barrier, true);
+    } else {
+      VkMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+      barrier.srcStageMask = srcStages;
+      barrier.srcAccessMask = srcAccess;
+      barrier.dstStageMask = dstStages;
+      barrier.dstAccessMask = dstAccess;
+
+      batch.addMemoryBarrier(barrier);
+    }
 
     if (cmdBuffer == DxvkCmdBuffer::ExecBuffer) {
       bool hasWrite = (srcAccess & vk::AccessWriteMask) || (srcLayout != dstLayout);

@@ -122,16 +122,49 @@ namespace dxvk {
       ((imageExtent.height + 7u) / 8u),
       1u);
 
-    // We can reasonably assume that the image is in GENERAL layout anyway
-    VkMemoryBarrier2 memoryBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-    memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    memoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-    memoryBarrier.dstStageMask = dstImage->info().stages | srcSlice.buffer()->info().stages;
-    memoryBarrier.dstAccessMask = dstImage->info().access | srcSlice.buffer()->info().access;
-
+    // We can reasonably assume that the image is in GENERAL layout anyway.
+    // Preserve an explicit image barrier for shared images written by the
+    // conversion compute shader so RADV WDDM2 tracks the per-image shader write.
     VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-    depInfo.memoryBarrierCount = 1u;
-    depInfo.pMemoryBarriers = &memoryBarrier;
+    VkMemoryBarrier2 memoryBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    VkImageMemoryBarrier2 imageBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+
+    if (unlikely(DxvkBarrierBatch::shouldKeepImageBarrier(dstImage->info().shared, VK_ACCESS_2_SHADER_WRITE_BIT))) {
+      imageBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      imageBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+      imageBarrier.dstStageMask = dstImage->info().stages;
+      imageBarrier.dstAccessMask = dstImage->info().access;
+      imageBarrier.oldLayout = dstImage->info().layout;
+      imageBarrier.newLayout = dstImage->info().layout;
+      imageBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      imageBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      imageBarrier.image = dstImage->handle();
+      imageBarrier.subresourceRange = vk::makeSubresourceRange(dstSubresource);
+
+      if (dstImage->info().flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) {
+        imageBarrier.subresourceRange.baseArrayLayer = 0u;
+        imageBarrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+      }
+
+      depInfo.imageMemoryBarrierCount = 1u;
+      depInfo.pImageMemoryBarriers = &imageBarrier;
+
+      memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      memoryBarrier.srcAccessMask = VK_ACCESS_2_NONE;
+      memoryBarrier.dstStageMask = srcSlice.buffer()->info().stages;
+      memoryBarrier.dstAccessMask = srcSlice.buffer()->info().access;
+
+      depInfo.memoryBarrierCount = 1u;
+      depInfo.pMemoryBarriers = &memoryBarrier;
+    } else {
+      memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      memoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+      memoryBarrier.dstStageMask = dstImage->info().stages | srcSlice.buffer()->info().stages;
+      memoryBarrier.dstAccessMask = dstImage->info().access | srcSlice.buffer()->info().access;
+
+      depInfo.memoryBarrierCount = 1u;
+      depInfo.pMemoryBarriers = &memoryBarrier;
+    }
 
     ctx->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
 

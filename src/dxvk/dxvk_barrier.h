@@ -316,15 +316,40 @@ namespace dxvk {
       const VkMemoryBarrier2&           barrier);
 
     /**
+     * \brief Checks whether an image barrier must be preserved
+     *
+     * Shared images written by shaders (UAV / storage image writes) need
+     * an explicit VkImageMemoryBarrier2 rather than collapsing into a global
+     * VkMemoryBarrier2 so RADV WDDM2 can track per-image shader writes on
+     * shared allocations. Only srcAccess is checked: dstAccess carries the
+     * image's full allowed access mask, which includes shader write even for
+     * read-only SRV sampling.
+     * \param [in] sharedImage Whether the image is shared
+     * \param [in] srcAccess Source access flags of the completed operation
+     * \returns \c true if an explicit image barrier must be kept
+     */
+    static bool shouldKeepImageBarrier(
+            bool                      sharedImage,
+            VkAccessFlags2            srcAccess) {
+      constexpr VkAccessFlags2 ShaderWriteMask
+        = VK_ACCESS_2_SHADER_WRITE_BIT
+        | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+      return sharedImage && (srcAccess & ShaderWriteMask) != 0u;
+    }
+
+    /**
      * \brief Adds an image barrier
      *
      * This will automatically turn into a normal memory barrier
      * if no queue family ownership transfer or layout transition
-     * happens.
+     * happens, unless \c keepImageBarrier is set.
      * \param [in] barrier Memory barrier
+     * \param [in] keepImageBarrier Force keeping an explicit image barrier
      */
     void addImageBarrier(
-      const VkImageMemoryBarrier2&      barrier);
+      const VkImageMemoryBarrier2&      barrier,
+            bool                        keepImageBarrier = false);
 
     /**
      * \brief Flushes batched memory barriers
