@@ -460,7 +460,8 @@ namespace dxvk {
 
 
   void DxvkBarrierBatch::addImageBarrier(
-    const VkImageMemoryBarrier2&      barrier) {
+    const VkImageMemoryBarrier2&      barrier,
+          bool                        keepImageBarrier) {
     if (unlikely(barrier.dstAccessMask & vk::AccessHostMask)) {
       m_hostSrcStages |= barrier.srcStageMask & vk::StageDeviceMask;
       m_hostDstAccess |= barrier.dstAccessMask & vk::AccessHostMask;
@@ -468,7 +469,8 @@ namespace dxvk {
 
     if (barrier.oldLayout != barrier.newLayout
      || barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex
-     || m_keepImageBarriers) {
+     || m_keepImageBarriers
+     || keepImageBarrier) {
       auto& entry = m_imageBarriers.emplace_back(barrier);
 
       entry.srcStageMask &= vk::StageDeviceMask;
