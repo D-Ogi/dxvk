@@ -124,6 +124,17 @@ dxvk_cs_test = executable('dxvk_cs_test', 'dxvk_cs_test.cpp',
 )
 test('dxvk-cs-chunk-exception', dxvk_cs_test)
 
+# Host test of DxvkBarrierBatch shared-image shader-write barrier preservation.
+# Drives DxvkBarrierBatch directly without a Vulkan device or GPU.
+dxvk_barrier_test = executable('dxvk_barrier_test', 'dxvk_barrier_test.cpp',
+  dependencies        : [ dxvk_dep, dxbc_spirv_dep, vkcommon_dep, lib_gdi32, lib_dxgi,
+                          lib_advapi32, lib_shell32, lib_ole32, lib_uuid,
+                          cpp.find_library('psapi') ] + dxvk_extra_deps,
+  include_directories : [ dxvk_include_path ],
+  install : false,
+)
+test('dxvk-barrier-shared-uav', dxvk_barrier_test)
+
 dxvk_image_min_lod_test = executable('dxvk_image_min_lod_test', 'dxvk_image_min_lod_test.cpp',
   install : false,
 )

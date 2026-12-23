@@ -436,6 +436,10 @@ namespace dxvk {
   : m_cmdBuffer(cmdBuffer), m_keepImageBarriers(device.perfHints().preferRenderPassOps) { }
 
 
+  DxvkBarrierBatch::DxvkBarrierBatch(DxvkCmdBuffer cmdBuffer, bool keepImageBarriers)
+  : m_cmdBuffer(cmdBuffer), m_keepImageBarriers(keepImageBarriers) { }
+
+
   DxvkBarrierBatch::~DxvkBarrierBatch() {
 
   }
