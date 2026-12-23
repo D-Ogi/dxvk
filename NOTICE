@@ -1,0 +1,25 @@
+dxvk, the fork that holds the Direct3D 11 engine of Nagi (amdgpu-wddm)
+
+The files and changes that name Nagi (amdgpu-wddm) or D-Ogi as the author are under the PolyForm Noncommercial License
+1.0.0. All other parts of this repository keep their own licenses and notices. The line below applies to our parts only.
+
+Required Notice: This product contains Nagi (amdgpu-wddm) by D-Ogi, https://github.com/D-Ogi/amdgpu-wddm. Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, https://polyformproject.org/licenses/noncommercial/1.0.0
+Required Notice: Unofficial community project, not affiliated with or endorsed by AMD, ASRock or Microsoft. Genuine releases are published only by D-Ogi, as source code with signed checksums (see SECURITY.md). Tester pre-releases are binary zips published by D-Ogi on the GitHub releases page of D-Ogi/amdgpu-wddm, with their SHA256 in the release notes and in manifest.json. A binary obtained anywhere else does not come from this project.
+
+DXVK keeps the zlib license of its authors. LICENSE holds that text, and each file names its own terms.
+
+A file that D-Ogi added to this fork carries the copyright line of D-Ogi and one
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0. A file of DXVK with changes of D-Ogi keeps the notice and the
+license of its author, with one line under them that names the changes. The zlib license asks for this: a changed
+version says that it is changed. A file that holds no content of D-Ogi is unchanged.
+
+Submodules of this repository, which carry their own licenses and notices:
+  include/native/directx (https://github.com/Joshua-Ashton/mingw-directx-headers) at commit 9df86f2341616ef1888ae59919feaa6d4fad693d
+  include/spirv (https://github.com/KhronosGroup/SPIRV-Headers.git) at commit 04f10f650d514df88b76d25e83db360142c7b174
+  include/vulkan (https://github.com/KhronosGroup/Vulkan-Headers) at commit 6802bb4733b63ed5efd3adb308a6c885ef180ea1
+  subprojects/dxbc-spirv (https://github.com/D-Ogi/dxbc-spirv.git) at commit 1e5548280024c7f9c20f3df4475278e710b54b57
+  subprojects/libdisplay-info (https://github.com/doitsujin/libdisplay-info.git) at commit e31831929007a7b46c4150a43597a2ba73d0db76
+
+Revision f24e49d1fa5a0e3b6c9068d3506302305eafd0e8 and every earlier revision keep the zlib terms for the changes of
+D-Ogi. That covers every release up to and including tester.39v10. The new terms apply from the revision that adds
+this file.
