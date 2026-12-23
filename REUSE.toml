@@ -1,30 +1,14 @@
-# REUSE 3.3. The files of this fork whose bytes must not change, and that therefore carry no
-# licence comment. Every other file of D-Ogi in this fork names its licence in its own first lines.
+# REUSE 3.3. The package of this fork. Every file of D-Ogi in this fork names its licence in its own
+# first lines, and a file whose bytes another program writes names it in the `<name>.license` file
+# beside it, so this file holds no entry for a single path.
 #
 # tools/quality/licence_tags.py of https://github.com/D-Ogi/amdgpu-wddm reads this file. It never
 # changes a file that an entry here matches, and its gate fails when an entry matches no file.
 #
-# This file states the licence of the files of D-Ogi only. A DXVK file that D-Ogi did not change is
-# not listed, and keeps the terms that it states itself.
+# This file states the licence of the files of D-Ogi only. A DXVK file that D-Ogi did not change
+# keeps the terms that it states itself.
 
 version = 1
 SPDX-PackageName = "dxvk, the fork for Nagi (amdgpu-wddm)"
 SPDX-PackageSupplier = "D-Ogi <6542335+D-Ogi@users.noreply.github.com>"
 SPDX-PackageDownloadLocation = "https://github.com/D-Ogi/dxvk"
-
-# The pull request template of the upstream project, which holds the box about the contribution
-# terms of D-Ogi. A reader of the template would see a comment of ours, so the dates of our changes
-# stand here instead.
-[[annotations]]
-path = [".github/PULL_REQUEST_TEMPLATE/pull_request_template.md"]
-precedence = "aggregate"
-SPDX-FileCopyrightText = "Changes for Nagi (amdgpu-wddm), 2026-12-23 to 2026-12-23: Copyright (c) 2026 D-Ogi, and the authors that the Git history of DXVK names"
-SPDX-License-Identifier = "Zlib AND PolyForm-Noncommercial-1.0.0"
-
-# The submodule list. Git reads this format, and a comment at its start belongs to no section, so
-# the dates of our changes stand here.
-[[annotations]]
-path = [".gitmodules"]
-precedence = "aggregate"
-SPDX-FileCopyrightText = "Changes for Nagi (amdgpu-wddm), 2026-09-28 to 2026-12-09: Copyright (c) 2026 D-Ogi, and the authors that the Git history of DXVK names"
-SPDX-License-Identifier = "Zlib AND PolyForm-Noncommercial-1.0.0"
