@@ -188,16 +188,23 @@ namespace dxvk::ddi {
 
 
   // The runtime's signature entries carry no stream (D3D11_1DDIARG_SIGNATURE_ENTRY), but a gs_5_0 program
-  // declares each output inside the dcl_stream block it belongs to. Each entry takes the first stream whose
-  // declarations cover its register and components and have not given those components to an earlier entry.
-  // A register used on two streams has one entry per stream, and the runtime lists them in stream order.
-  static void DeriveOutputStreams(
+  // declares each output inside the dcl_stream block it belongs to. With DeriveStreams, each entry takes the first
+  // stream whose declarations cover its register and components and have not given those components to an earlier
+  // entry. A register used on two streams has one entry per stream, and the runtime lists them in stream order.
+  //
+  // For a stream output shader, the runtime leaves out the outputs of each stream that does not go to the
+  // rasterizer. With D3D11_SO_NO_RASTERIZED_STREAM the signature is empty. The stream output declaration
+  // still names those registers, so AddMissing makes an entry of each declared output that no entry has taken.
+  static void CompleteOutputs(
     const std::vector<uint8_t>&                     ProgramChunk,
+          bool                                      DeriveStreams,
+          bool                                      AddMissing,
           std::vector<BC250_DXVK_SIGNATURE_ENTRY>&  Entries) {
     struct Declared {
       uint32_t reg;
       uint32_t mask;
       uint32_t stream;
+      uint32_t sysval;
       uint32_t claimed;
     };
 
@@ -222,8 +229,12 @@ namespace dxvk::ddi {
         stream = dst.getIndex(0u);
       } else if ((opCode == OpCode::eDclOutput || opCode == OpCode::eDclOutputSgv || opCode == OpCode::eDclOutputSiv)
               && dst.getRegisterType() == RegisterType::eOutput && dst.getIndexDimensions()) {
+        // The token of a system value has the number of D3D10_SB_NAME, as the DDI entry has
+        uint32_t sysval = opCode != OpCode::eDclOutput && op.getImmCount()
+          ? op.getImm(0u).getImmediate<uint32_t>(0u) : 0u;
+
         declared.push_back({ dst.getIndex(dst.getIndexDimensions() - 1u),
-          uint32_t(uint8_t(dst.getWriteMask())), stream, 0u });
+          uint32_t(uint8_t(dst.getWriteMask())), stream, sysval, 0u });
       }
     }
 
@@ -234,12 +245,24 @@ namespace dxvk::ddi {
         continue;
 
       for (auto& d : declared) {
-        if (d.reg == e.Register && (d.mask & mask) && !(d.claimed & mask)) {
+        if (d.reg == e.Register && (d.mask & mask) && !(d.claimed & mask) && (DeriveStreams || d.stream == e.Stream)) {
           e.Stream = BYTE(d.stream);
           d.claimed |= mask;
           break;
         }
       }
+    }
+
+    for (const auto& d : declared) {
+      uint32_t mask = d.mask & ~d.claimed;
+
+      if (!AddMissing || !mask)
+        continue;
+
+      // A declaration has no component type. Stream output stores the 32 bits of a register as they are, so
+      // UINT32 is correct for each value; position, clip and cull distances are FLOAT32 by definition.
+      bool isFloat = d.sysval >= 1u && d.sysval <= 3u;
+      Entries.push_back({ d.sysval, d.reg, BYTE(mask), BYTE(d.stream), isFloat ? 3u : 1u, 0u });
     }
   }
 
@@ -297,14 +320,16 @@ namespace dxvk::ddi {
     std::memcpy(&code[4], &codeSize, 4u);
     std::memcpy(&code[8], pCode, codeSize);
 
-    // Streams of a gs_5_0 output signature, unless the shell passed them (ENTRY2 from a runtime that fills it)
-    std::vector<BC250_DXVK_SIGNATURE_ENTRY> streamOutputs;
+    // Streams of a gs_5_0 output signature, unless the shell passed them (ENTRY2 from a runtime that fills it), and
+    // the outputs that only stream output uses
+    std::vector<BC250_DXVK_SIGNATURE_ENTRY> completeOutputs;
+    bool deriveStreams = hasStreams && std::none_of(output.Entries, output.Entries + output.NumEntries,
+      [] (const BC250_DXVK_SIGNATURE_ENTRY& e) { return e.Stream != 0u; });
 
-    if (hasStreams && output.NumEntries && std::none_of(output.Entries, output.Entries + output.NumEntries,
-        [] (const BC250_DXVK_SIGNATURE_ENTRY& e) { return e.Stream != 0u; })) {
-      streamOutputs.assign(output.Entries, output.Entries + output.NumEntries);
-      DeriveOutputStreams(code, streamOutputs);
-      output.Entries = streamOutputs.data();
+    if (deriveStreams || pDesc->StreamOutput) {
+      completeOutputs.assign(output.Entries, output.Entries + output.NumEntries);
+      CompleteOutputs(code, deriveStreams, pDesc->StreamOutput != nullptr, completeOutputs);
+      output = { completeOutputs.data(), UINT(completeOutputs.size()) };
     }
 
     Signature isgn, osgn, pcsg;

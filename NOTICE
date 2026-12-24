@@ -17,7 +17,7 @@ Submodules of this repository, which carry their own licenses and notices:
   include/native/directx (https://github.com/Joshua-Ashton/mingw-directx-headers) at commit 9df86f2341616ef1888ae59919feaa6d4fad693d
   include/spirv (https://github.com/KhronosGroup/SPIRV-Headers.git) at commit 04f10f650d514df88b76d25e83db360142c7b174
   include/vulkan (https://github.com/KhronosGroup/Vulkan-Headers) at commit 6802bb4733b63ed5efd3adb308a6c885ef180ea1
-  subprojects/dxbc-spirv (https://github.com/D-Ogi/dxbc-spirv.git) at commit 1e5548280024c7f9c20f3df4475278e710b54b57
+  subprojects/dxbc-spirv (https://github.com/D-Ogi/dxbc-spirv.git) at commit 5367487637fcefe88ef39cfc12b2fa8779a21a71
   subprojects/libdisplay-info (https://github.com/doitsujin/libdisplay-info.git) at commit e31831929007a7b46c4150a43597a2ba73d0db76
 
 Revision f24e49d1fa5a0e3b6c9068d3506302305eafd0e8 and every earlier revision keep the zlib terms for the changes of
