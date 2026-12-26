@@ -9,10 +9,12 @@
 // Prints "PASSED: 0 failure(s)" or "FAILED: <n> failure(s)" and returns 0 or 1.
 
 #include <cstdio>
+#include <vector>
 
 #include <dxbc/dxbc_interface.h>
 
 #include "../d3d11/d3d11_class_linkage.h"
+#include "../d3d11/d3d11_cmdlist.h"
 #include "../d3d11/d3d11_context_state.h"
 
 using namespace dxvk;
@@ -107,6 +109,82 @@ int main() {
     "reset returns the first slot to the unassigned data");
   Check(!state.data[D3D11ClassInstanceState::MaxInstances - 1u].data,
     "reset clears the data of the last slot, which no count covers");
+
+  // When instanceCount is 0, reset skips the 24 KiB data clear across all 6 stages.
+  state.data[0u] = encoded;
+  state.data[D3D11ClassInstanceState::MaxInstances - 1u] = encoded;
+  state.reset();
+  Check(state.instanceCount == 0u, "reset with zero instanceCount keeps count zero");
+  Check(state.data[0u].data == encoded.data
+     && state.data[D3D11ClassInstanceState::MaxInstances - 1u].data == encoded.data,
+    "reset with zero instanceCount skips redundant data wipe");
+
+  // IA reset must reset maxVbCount so subsequent command lists do not unbind stale slots.
+  D3D11ContextStateIA iaState;
+  iaState.primitiveTopology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+  iaState.vertexBuffers[0u].stride = 32u;
+  iaState.vertexBuffers[2u].offset = 64u;
+  iaState.maxVbCount = 3u;
+  iaState.indexBuffer.offset = 128u;
+  iaState.indexBuffer.format = DXGI_FORMAT_R32_UINT;
+  iaState.reset();
+  Check(iaState.maxVbCount == 0u, "IA reset clears maxVbCount");
+  Check(iaState.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED, "IA reset clears topology");
+  Check(iaState.vertexBuffers[0u].stride == 0u && iaState.vertexBuffers[2u].offset == 0u,
+    "IA reset clears bound vertex buffer slots");
+  Check(iaState.indexBuffer.offset == 0u && iaState.indexBuffer.format == DXGI_FORMAT_UNKNOWN,
+    "IA reset clears index buffer state");
+
+  // SO reset must clear maxSoCount and active target offsets.
+  D3D11ContextStateSO soState;
+  soState.targets[0u].offset = 16u;
+  soState.targets[1u].offset = 32u;
+  soState.maxSoCount = 2u;
+  soState.reset();
+  Check(soState.maxSoCount == 0u, "SO reset clears maxSoCount");
+  Check(soState.targets[0u].offset == 0u && soState.targets[1u].offset == 0u,
+    "SO reset clears bound target slots");
+
+  // D3D11CommandList::EmitToCsThread function-pointer dispatch replay.
+  {
+    DxvkCsChunkPool pool;
+    DxvkCsThread cs(nullptr, true);
+    std::vector<int> trace;
+
+    struct ReplayCtx {
+      DxvkCsThread* cs;
+      uint64_t      totalCost;
+      uint32_t      chunkCount;
+    } replayCtx = { &cs, 0u, 0u };
+
+    auto dispatchOwned = [] (
+            void*           pCtx,
+      const DxvkCsChunkRef& Chunk,
+            uint64_t        Cost,
+            GpuFlushType) -> uint64_t {
+      auto* ctx = static_cast<ReplayCtx*>(pCtx);
+      ctx->totalCost += Cost;
+      ctx->chunkCount += 1u;
+      return ctx->cs->dispatchChunk(DxvkCsChunkRef(Chunk));
+    };
+
+    D3D11CommandList cmdList(nullptr, 0u);
+
+    for (int i = 0; i < 4; i++) {
+      DxvkCsChunkRef chunk(pool.allocChunk(DxvkCsChunkFlags()), &pool);
+      chunk->push([&trace, i] (DxvkContext*) { trace.push_back(i + 1); });
+      cmdList.AddChunk(std::move(chunk), uint64_t(i + 10));
+    }
+
+    cmdList.EmitToCsThread(dispatchOwned, &replayCtx);
+    cmdList.EmitToCsThread(dispatchOwned, &replayCtx);
+
+    const std::vector<int> expectedTrace = { 1, 2, 3, 4, 1, 2, 3, 4 };
+    Check(trace == expectedTrace, "D3D11CommandList dispatch preserves FIFO order across replays");
+    Check(replayCtx.chunkCount == 8u, "D3D11CommandList replayed all 4 chunks twice");
+    Check(replayCtx.totalCost == 92u, "D3D11CommandList accumulated exact chunk costs");
+    Check(cs.lastSequenceNumber() == 8u, "D3D11CommandList advanced CS sequence monotonically");
+  }
 
   std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures ? 1 : 0;

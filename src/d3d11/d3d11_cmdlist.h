@@ -1,12 +1,14 @@
 #pragma once
 
-#include <functional>
-
 #include "d3d11_context.h"
 
 namespace dxvk {
   
-  using D3D11ChunkDispatchProc = std::function<uint64_t (DxvkCsChunkRef&&, uint64_t, GpuFlushType)>;
+  using D3D11ChunkDispatchFn = uint64_t (*)(
+          void*                 pContext,
+    const DxvkCsChunkRef&       Chunk,
+          uint64_t              Cost,
+          GpuFlushType          FlushType);
 
   class D3D11CommandList : public D3D11DeviceChild<ID3D11CommandList> {
     
@@ -35,7 +37,8 @@ namespace dxvk {
             D3D11CommandList*   pCommandList);
 
     void EmitToCsThread(
-      const D3D11ChunkDispatchProc& DispatchProc);
+            D3D11ChunkDispatchFn  DispatchFn,
+            void*                 pContext);
 
     void TrackResourceUsage(
             ID3D11Resource*     pResource,

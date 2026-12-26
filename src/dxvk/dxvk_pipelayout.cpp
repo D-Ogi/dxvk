@@ -67,7 +67,20 @@ namespace dxvk {
           uint32_t                    count,
     const DxvkDescriptorUpdateInfo*   infos)
   : m_device(nullptr), m_bindingCount(count) {
+    m_heap.memorySize = setSize;
     m_heap.update = DxvkDescriptorUpdateList(descriptorSize, setSize, count, infos);
+
+    bool isContiguousRawBuffer16 = descriptorSize == 16u
+      && count > 0u
+      && setSize >= count * 16u;
+
+    for (uint32_t i = 0u; i < count && isContiguousRawBuffer16; i++) {
+      const bool isRawBuf = infos[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                         || infos[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      isContiguousRawBuffer16 = isRawBuf && infos[i].offset == i * 16u;
+    }
+
+    m_heap.contiguousRawBuffer16 = isContiguousRawBuffer16;
   }
 
 
@@ -170,6 +183,21 @@ namespace dxvk {
 
     m_heap.update = DxvkDescriptorUpdateList(m_device,
       m_heap.memorySize, descriptors.size(), descriptors.data());
+
+    bool isContiguousRawBuffer16 = !descriptors.empty()
+      && m_heap.memorySize >= descriptors.size() * 16u;
+
+    for (size_t i = 0u; i < descriptors.size() && isContiguousRawBuffer16; i++) {
+      const auto& e = descriptors[i];
+      const bool isRawBuf = e.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                         || e.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      const uint32_t descSize = m_device->getDescriptorProperties()
+        .getDescriptorTypeInfo(e.descriptorType).size;
+
+      isContiguousRawBuffer16 = isRawBuf && descSize == 16u && e.offset == i * 16u;
+    }
+
+    m_heap.contiguousRawBuffer16 = isContiguousRawBuffer16;
   }
 
 
@@ -234,6 +262,21 @@ namespace dxvk {
 
     m_heap.update = DxvkDescriptorUpdateList(m_device,
       m_heap.memorySize, descriptors.size(), descriptors.data());
+
+    bool isContiguousRawBuffer16 = !descriptors.empty()
+      && m_heap.memorySize >= descriptors.size() * 16u;
+
+    for (size_t i = 0u; i < descriptors.size() && isContiguousRawBuffer16; i++) {
+      const auto& e = descriptors[i];
+      const bool isRawBuf = e.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                         || e.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      const uint32_t descSize = m_device->getDescriptorProperties()
+        .getDescriptorTypeInfo(e.descriptorType).size;
+
+      isContiguousRawBuffer16 = isRawBuf && descSize == 16u && e.offset == i * 16u;
+    }
+
+    m_heap.contiguousRawBuffer16 = isContiguousRawBuffer16;
   }
 
 

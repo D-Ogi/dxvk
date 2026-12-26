@@ -983,6 +983,18 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether all descriptors are contiguous 16-byte raw buffers
+     *
+     * True when the set is non-empty, every descriptor is a 16-byte uniform
+     * or storage buffer descriptor placed contiguously at offset \c i * 16,
+     * and the set memory covers all descriptors.
+     * \returns \c true if the layout qualifies for direct 16-byte WC streaming
+     */
+    bool isContiguousRawBuffer16() const {
+      return m_heap.contiguousRawBuffer16;
+    }
+
+    /**
      * \brief Queries binding type and offset in the set
      *
      * Can only be used when not using the legacy binding model.
@@ -1020,6 +1032,7 @@ namespace dxvk {
 
     struct {
       VkDeviceSize                memorySize = 0u;
+      bool                        contiguousRawBuffer16 = false;
       DxvkDescriptorUpdateList    update;
 
       small_vector<DxvkDescriptorUpdateInfo, 32> bindingLayouts;

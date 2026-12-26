@@ -255,6 +255,12 @@ namespace dxvk {
     bool                    m_hasPendingUnresolvedPass = false;
     uint32_t                m_discardOomFallbackCount  = 0u;
 
+    static uint64_t DispatchCommandListChunkOwned(
+            void*                       pContext,
+      const DxvkCsChunkRef&             Chunk,
+            uint64_t                    Cost,
+            GpuFlushType                FlushType);
+
     bool TryEmitInlineInvalidateBuffer(
             D3D11Buffer*                pResource,
             Rc<DxvkResourceAllocation>& bufferSlice);

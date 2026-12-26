@@ -228,6 +228,27 @@ namespace dxvk {
   }
 
 
+  uint64_t D3D11ImmediateContext::DispatchCommandListChunkOwned(
+          void*                 pContext,
+    const DxvkCsChunkRef&       Chunk,
+          uint64_t              Cost,
+          GpuFlushType          FlushType) {
+    auto* self = static_cast<D3D11ImmediateContext*>(pContext);
+
+    self->EmitCsChunk(DxvkCsChunkRef(Chunk));
+
+    // Return the sequence number from before the flush since
+    // that is actually going to be needed for resource tracking
+    uint64_t csSeqNum = self->m_csSeqNum;
+
+    // Consider a flush after every chunk in case the app
+    // submits a very large command list or the GPU is idle
+    self->AddCost(Cost);
+    self->ConsiderFlush(FlushType);
+    return csSeqNum;
+  }
+
+
   void STDMETHODCALLTYPE D3D11ImmediateContext::ExecuteCommandList(
           ID3D11CommandList*  pCommandList,
           BOOL                RestoreContextState) {
@@ -249,25 +270,13 @@ namespace dxvk {
     // Flush any outstanding commands so that
     // we don't mess up the execution order
     FlushCsChunk();
-    
+
     // As an optimization, flush everything if the
     // number of pending draw calls is high enough.
     ConsiderFlush(GpuFlushType::ImplicitWeakHint);
 
     // Dispatch command list to the CS thread
-    commandList->EmitToCsThread([this] (DxvkCsChunkRef&& chunk, uint64_t cost, GpuFlushType flushType) {
-      EmitCsChunk(std::move(chunk));
-
-      // Return the sequence number from before the flush since
-      // that is actually going to be needed for resource tracking
-      uint64_t csSeqNum = m_csSeqNum;
-
-      // Consider a flush after every chunk in case the app
-      // submits a very large command list or the GPU is idle
-      AddCost(cost);
-      ConsiderFlush(flushType);
-      return csSeqNum;
-    });
+    commandList->EmitToCsThread(&DispatchCommandListChunkOwned, this);
 
     // Restore the immediate context's state
     if (RestoreContextState)

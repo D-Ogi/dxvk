@@ -1047,6 +1047,233 @@ namespace {
     }
   }
 
+  void testDirectWcProbedDescriptorEmission() {
+    // 1. Positive and negative tests for DxvkDescriptorSetLayout::isContiguousRawBuffer16().
+    {
+      const std::array<DxvkDescriptorUpdateInfo, 4> pure4 = {{
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0u  },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48u },
+      }};
+      DxvkDescriptorSetLayout layoutPure4(16u, 64u, 4u, pure4.data());
+      CHECK(layoutPure4.isContiguousRawBuffer16());
+      CHECK(layoutPure4.getMemorySize() == 64u);
+
+      const std::array<DxvkDescriptorUpdateInfo, 2> pure2Padded = {{
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0u  },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16u },
+      }};
+      DxvkDescriptorSetLayout layoutPure2Padded(16u, 64u, 2u, pure2Padded.data());
+      CHECK(layoutPure2Padded.isContiguousRawBuffer16());
+      CHECK(layoutPure2Padded.getMemorySize() == 64u);
+
+      const std::array<DxvkDescriptorUpdateInfo, 2> mixedImgBuf = {{
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  0u  },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16u },
+      }};
+      DxvkDescriptorSetLayout layoutMixed(16u, 64u, 2u, mixedImgBuf.data());
+      CHECK(!layoutMixed.isContiguousRawBuffer16());
+
+      DxvkDescriptorSetLayout layoutWrongSize(32u, 64u, 2u, pure2Padded.data());
+      CHECK(!layoutWrongSize.isContiguousRawBuffer16());
+
+      const std::array<DxvkDescriptorUpdateInfo, 2> gapped = {{
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0u  },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32u },
+      }};
+      DxvkDescriptorSetLayout layoutGapped(16u, 64u, 2u, gapped.data());
+      CHECK(!layoutGapped.isContiguousRawBuffer16());
+
+      const std::array<DxvkDescriptorUpdateInfo, 2> nonZeroBase = {{
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32u },
+      }};
+      DxvkDescriptorSetLayout layoutNonZeroBase(16u, 64u, 2u, nonZeroBase.data());
+      CHECK(!layoutNonZeroBase.isContiguousRawBuffer16());
+
+      DxvkDescriptorSetLayout layoutEmpty(16u, 64u, 0u, nullptr);
+      CHECK(!layoutEmpty.isContiguousRawBuffer16());
+
+      DxvkDescriptorSetLayout layoutTooSmall(16u, 16u, 2u, pure2Padded.data());
+      CHECK(!layoutTooSmall.isContiguousRawBuffer16());
+    }
+
+    // 2. Direct-to-WC probed emission with tail zeroing, permuted indexInSet,
+    //    single-descriptor fallback guards, and mixed-range blocks.
+    {
+      g_mockDriver = { };
+      g_mockDriver.dw1Mask = 0x00020000u;
+      g_mockDriver.dw3Ubo  = 0x31002FACu;
+      g_mockDriver.dw3Ssbo = 0x31016FACu;
+      g_mockDriver.sizeAlign = 4u;
+      g_mockDriver.clearUboVaBit46 = true;
+
+      DxvkDescriptorCopyWorker worker(&mockRawDriverWrite, 16u, 16u);
+      CHECK(worker.usesProbedRawBufferWriter());
+
+      // Case A: 3 buffers (48 bytes) in a 128-byte set with 80 bytes of tail padding,
+      // plus permuted indexInSet ordering.
+      constexpr uint32_t PaddedSetSize = 128u;
+      const std::array<DxvkDescriptorUpdateInfo, 3> buf3Infos = {{
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0u  },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32u },
+      }};
+      DxvkDescriptorSetLayout buf3Layout(16u, PaddedSetSize, 3u, buf3Infos.data());
+      CHECK(buf3Layout.isContiguousRawBuffer16());
+
+      g_mockDriver.callCount = 0u;
+      g_mockDriver.entryCount = 0u;
+
+      const std::array<DxvkDescriptorCopyBuffer, 3> permBufs = {{
+        { 0x00004123456789A0ull, 257u, 2u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) },
+        { 0x0000100020003000ull, 80u,  0u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) },
+        { 0x00004FEDCBA98760ull, 513u, 1u, uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) },
+      }};
+
+      alignas(64) std::array<uint8_t, PaddedSetSize> directOut;
+      directOut.fill(0xCCu);
+      auto e = worker.allocEntry(&buf3Layout, directOut.data(), 3u, 3u);
+      for (uint32_t j = 0u; j < 3u; j++) {
+        e.descriptors[j] = nullptr;
+        e.buffers[j] = permBufs[j];
+      }
+      worker.getSyncHandle();
+
+      CHECK(g_mockDriver.callCount == 0u);
+      CHECK(g_mockDriver.entryCount == 0u);
+
+      // Reference output ordered by indexInSet.
+      DxvkDescriptor refDescs[3] = { };
+      mockRawDriverWrite(nullptr, refDescs, 3u, permBufs.data());
+      const DxvkDescriptor* refPtrs[3] = { nullptr, nullptr, nullptr };
+      for (uint32_t j = 0u; j < 3u; j++)
+        refPtrs[permBufs[j].indexInSet] = &refDescs[j];
+
+      alignas(64) std::array<uint8_t, PaddedSetSize> refOut;
+      refOut.fill(0xDDu);
+      buf3Layout.update(refOut.data(), refPtrs);
+      CHECK(std::memcmp(directOut.data(), refOut.data(), PaddedSetSize) == 0);
+
+      for (uint32_t b = 48u; b < PaddedSetSize; b++)
+        CHECK(directOut[b] == 0u);
+
+      // Case B: Fallback guards on direct-to-WC path (zero VA with non-zero size,
+      // VA >= 2^48, sub-16B VA, size overflow, unsupported type) + tail zeroing.
+      constexpr uint32_t GuardSetSize = 128u;
+      const std::array<DxvkDescriptorUpdateInfo, 6> guardInfos = {{
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0u  },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 48u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 80u },
+      }};
+      DxvkDescriptorSetLayout guardLayout(16u, GuardSetSize, 6u, guardInfos.data());
+      CHECK(guardLayout.isContiguousRawBuffer16());
+
+      const std::array<DxvkDescriptorCopyBuffer, 6> guardBufs = {{
+        { 0x0000100020003000ull, 64u,         0u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) },
+        { 0x0000000000000000ull, 64u,         1u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) },
+        { 0x0001000000001000ull, 64u,         2u, uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) },
+        { 0x0000100020003004ull, 64u,         3u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) },
+        { 0x0000100020004000ull, 0xFFFFFFFDu, 4u, uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) },
+        { 0x0000100020005000ull, 64u,         5u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) },
+      }};
+
+      g_mockDriver.callCount = 0u;
+      g_mockDriver.entryCount = 0u;
+
+      alignas(64) std::array<uint8_t, GuardSetSize> guardOut;
+      guardOut.fill(0xAAu);
+      auto ge = worker.allocEntry(&guardLayout, guardOut.data(), 6u, 6u);
+      for (uint32_t j = 0u; j < 6u; j++) {
+        ge.descriptors[j] = nullptr;
+        ge.buffers[j] = guardBufs[j];
+      }
+      worker.getSyncHandle();
+
+      // Slot 0 runs inline; slots 1..5 each trigger single-descriptor fallback.
+      CHECK(g_mockDriver.callCount == 5u);
+      CHECK(g_mockDriver.entryCount == 5u);
+
+      DxvkDescriptor refGuardDescs[6] = { };
+      mockRawDriverWrite(nullptr, refGuardDescs, 6u, guardBufs.data());
+      const DxvkDescriptor* refGuardPtrs[6] = {
+        &refGuardDescs[0], &refGuardDescs[1], &refGuardDescs[2],
+        &refGuardDescs[3], &refGuardDescs[4], &refGuardDescs[5],
+      };
+      alignas(64) std::array<uint8_t, GuardSetSize> refGuardOut;
+      refGuardOut.fill(0xBBu);
+      guardLayout.update(refGuardOut.data(), refGuardPtrs);
+      CHECK(std::memcmp(guardOut.data(), refGuardOut.data(), GuardSetSize) == 0);
+      for (uint32_t b = 96u; b < GuardSetSize; b++)
+        CHECK(guardOut[b] == 0u);
+
+      // Case C: Single block mixing pure image range (bufferCount == 0),
+      // mixed image+buffer range (fallback batch), and direct-to-WC buffer range.
+      const std::array<DxvkDescriptorUpdateInfo, 1> imgOnlyInfo = {{
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 0u },
+      }};
+      DxvkDescriptorSetLayout imgOnlyLayout(16u, 64u, 1u, imgOnlyInfo.data());
+      CHECK(!imgOnlyLayout.isContiguousRawBuffer16());
+
+      const std::array<DxvkDescriptorUpdateInfo, 2> mixedInfos = {{
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  0u  },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16u },
+      }};
+      DxvkDescriptorSetLayout mixedLayout(16u, 64u, 2u, mixedInfos.data());
+      CHECK(!mixedLayout.isContiguousRawBuffer16());
+
+      DxvkDescriptor imgDesc = { };
+      fillDescriptorPattern(imgDesc, 0x37u);
+
+      alignas(64) std::array<uint8_t, 64> outImg;
+      alignas(64) std::array<uint8_t, 64> outMixed;
+      alignas(64) std::array<uint8_t, PaddedSetSize> outDirect;
+      outImg.fill(0xEEu);
+      outMixed.fill(0xEEu);
+      outDirect.fill(0xEEu);
+
+      const DxvkDescriptorCopyBuffer mixedBuf = {
+        0x0000123456789AB0ull, 128u, 1u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+      };
+
+      g_mockDriver.callCount = 0u;
+      g_mockDriver.entryCount = 0u;
+
+      auto r0 = worker.allocEntry(&imgOnlyLayout, outImg.data(), 1u, 0u);
+      r0.descriptors[0] = &imgDesc;
+
+      auto r1 = worker.allocEntry(&mixedLayout, outMixed.data(), 2u, 1u);
+      r1.descriptors[0] = &imgDesc;
+      r1.descriptors[1] = nullptr;
+      r1.buffers[0] = mixedBuf;
+
+      auto r2 = worker.allocEntry(&buf3Layout, outDirect.data(), 3u, 3u);
+      for (uint32_t j = 0u; j < 3u; j++) {
+        r2.descriptors[j] = nullptr;
+        r2.buffers[j] = permBufs[j];
+      }
+
+      worker.getSyncHandle();
+      CHECK(g_mockDriver.callCount == 0u);
+      CHECK(std::memcmp(outImg.data(), imgDesc.descriptor.data(), 16u) == 0);
+      for (uint32_t b = 16u; b < 64u; b++)
+        CHECK(outImg[b] == 0u);
+
+      DxvkDescriptor refMixedBuf = { };
+      mockRawDriverWrite(nullptr, &refMixedBuf, 1u, &mixedBuf);
+      const DxvkDescriptor* refMixedPtrs[2] = { &imgDesc, &refMixedBuf };
+      alignas(64) std::array<uint8_t, 64> refMixedOut;
+      refMixedOut.fill(0xDDu);
+      mixedLayout.update(refMixedOut.data(), refMixedPtrs);
+      CHECK(std::memcmp(outMixed.data(), refMixedOut.data(), 64u) == 0);
+      CHECK(std::memcmp(outDirect.data(), refOut.data(), PaddedSetSize) == 0);
+    }
+  }
+
 }
 
 int main() {
@@ -1056,6 +1283,7 @@ int main() {
   testCoalescedSrvBindParity();
   testProbedRawBufferWriterAndBatching();
   testDiscardTrackingAndDirectInline();
+  testDirectWcProbedDescriptorEmission();
 
   if (g_failures) {
     std::fprintf(stderr, "dxvk_inline_perf2_test FAILED (%d failures)\n", g_failures);

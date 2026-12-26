@@ -177,6 +177,7 @@ namespace dxvk {
         vertexBuffers[i] = D3D11VertexBufferBinding();
 
       indexBuffer = D3D11IndexBufferBinding();
+      maxVbCount = 0;
     }
   };
   
@@ -286,10 +287,13 @@ namespace dxvk {
 
   struct D3D11ContextStateSO {
     std::array<D3D11ContextSoTarget, D3D11_SO_BUFFER_SLOT_COUNT> targets = { };
+    uint32_t maxSoCount = 0u;
 
     void reset() {
-      for (uint32_t i = 0; i < targets.size(); i++)
+      for (uint32_t i = 0; i < maxSoCount; i++)
         targets[i] = D3D11ContextSoTarget();
+
+      maxSoCount = 0u;
     }
   };
   
@@ -319,6 +323,7 @@ namespace dxvk {
     D3D11ShaderTypeFlags shadersUsed = 0u;
     D3D11ShaderTypeFlags shadersDirty = 0u;
     D3D11ShaderTypeFlags graphicsUavShaders = 0u;
+    D3D11ShaderTypeFlags icbShaders = 0u;
 
     D3D11ShaderStageState<D3D11BindingMask> bindingsUsed;
     D3D11ShaderStageState<D3D11BindingMask> bindingsDirty;
@@ -327,6 +332,7 @@ namespace dxvk {
       shadersUsed = 0u;
       shadersDirty = 0u;
       graphicsUavShaders = 0u;
+      icbShaders = 0u;
 
       bindingsUsed.reset();
       bindingsDirty.reset();
@@ -348,11 +354,13 @@ namespace dxvk {
     std::array<D3D11InstanceData, MaxInstances> data;
 
     void reset() {
-      for (uint32_t i = 0u; i < instanceCount; i++)
-        instances[i] = nullptr;
+      if (unlikely(instanceCount)) {
+        for (uint32_t i = 0u; i < instanceCount; i++)
+          instances[i] = nullptr;
 
-      data = { };
-      instanceCount = 0u;
+        data = { };
+        instanceCount = 0u;
+      }
     }
   };
 
@@ -390,11 +398,13 @@ namespace dxvk {
    * \brief Maximum used binding numbers in a shader stage
    */
   struct D3D11MaxUsedStageBindings {
-    uint32_t cbvCount     : 5;
-    uint32_t srvCount     : 9;
-    uint32_t uavCount     : 7;
-    uint32_t samplerCount : 5;
-    uint32_t reserved     : 6;
+    uint32_t cbvCount        : 5;
+    uint32_t srvCount        : 9;
+    uint32_t uavCount        : 7;
+    uint32_t samplerCount    : 5;
+    uint32_t hasIcb          : 1;
+    uint32_t hasInstanceData : 1;
+    uint32_t reserved        : 4;
   };
 
   /**

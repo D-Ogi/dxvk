@@ -2644,6 +2644,9 @@ namespace dxvk {
         m_state.so.targets[i].buffer.ptr(),
         m_state.so.targets[i].offset);
     }
+
+    m_state.so.maxSoCount = std::clamp(NumBuffers,
+      m_state.so.maxSoCount, uint32_t(m_state.so.targets.size()));
   }
 
 
@@ -3657,6 +3660,9 @@ namespace dxvk {
     if (pShaderModule) {
       auto buffer = pShaderModule->GetIcb();
       auto shader = pShaderModule->GetShader();
+
+      if (unlikely(buffer.defined()))
+        m_state.lazy.icbShaders.set(ShaderStage);
 
       if (unlikely(shader->needsCompile()))
         m_device->requestCompileShader(shader);
@@ -4933,6 +4939,8 @@ namespace dxvk {
       result.stages[i].srvCount = m_state.srv[stage].maxCount;
       result.stages[i].uavCount = 0;
       result.stages[i].samplerCount = m_state.samplers[stage].maxCount;
+      result.stages[i].hasIcb = m_state.lazy.icbShaders.test(stage) ? 1u : 0u;
+      result.stages[i].hasInstanceData = m_state.instances[stage].instanceCount ? 1u : 0u;
       result.stages[i].reserved = 0;
     }
 
@@ -4940,7 +4948,7 @@ namespace dxvk {
     result.stages[uint32_t(D3D11ShaderType::eCompute)].uavCount = m_state.uav.maxCount;
 
     result.vbCount = m_state.ia.maxVbCount;
-    result.soCount = D3D11_SO_BUFFER_SLOT_COUNT;
+    result.soCount = m_state.so.maxSoCount;
     return result;
   }
 
@@ -5018,10 +5026,14 @@ namespace dxvk {
         auto programType = D3D11ShaderType(i);
         auto stage = GetShaderStage(programType);
 
-        // Unbind constant buffers, including the shader's ICB and instance data buffer
+        // Unbind constant buffers, including the shader's ICB and instance data buffer if used
         auto cbSlotId = D3D11ShaderResourceMapping::computeCbvBinding(programType, 0);
-        ctx->bindUniformBuffer(stage, cbSlotId + D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 0u, DxvkBufferSlice());
-        ctx->bindUniformBuffer(stage, cbSlotId + D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 1u, DxvkBufferSlice());
+
+        if (unlikely(cUsedBindings.stages[i].hasIcb))
+          ctx->bindUniformBuffer(stage, cbSlotId + D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 0u, DxvkBufferSlice());
+
+        if (unlikely(cUsedBindings.stages[i].hasInstanceData))
+          ctx->bindUniformBuffer(stage, cbSlotId + D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 1u, DxvkBufferSlice());
 
         for (uint32_t j = 0; j < cUsedBindings.stages[i].cbvCount; j++)
           ctx->bindUniformBuffer(stage, cbSlotId + j, DxvkBufferSlice());
@@ -5049,8 +5061,8 @@ namespace dxvk {
           auto ctrSlotId = D3D11ShaderResourceMapping::computeUavCounterBinding(programType, 0);
 
           for (uint32_t j = 0; j < cUsedBindings.stages[i].uavCount; j++) {
-            ctx->bindResourceImageView(stages, uavSlotId, nullptr);
-            ctx->bindResourceBufferView(stages, ctrSlotId, nullptr);
+            ctx->bindResourceImageView(stages, uavSlotId + j, nullptr);
+            ctx->bindResourceBufferView(stages, ctrSlotId + j, nullptr);
           }
         }
       }
@@ -5231,7 +5243,7 @@ namespace dxvk {
         m_state.ia.vertexBuffers[i].stride);
     }
 
-    for (uint32_t i = 0; i < m_state.so.targets.size(); i++)
+    for (uint32_t i = 0; i < m_state.so.maxSoCount; i++)
       BindXfbBuffer(i, m_state.so.targets[i].buffer.ptr(), ~0u);
 
     // Reset dirty binding and shader masks before applying

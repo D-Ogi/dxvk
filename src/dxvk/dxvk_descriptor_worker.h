@@ -242,6 +242,22 @@ namespace dxvk {
 
     void processBlock(Block& block);
 
+    no_inline void processRangeBatchFallback(
+      const Block&                    block,
+            uint32_t                  startRange,
+            uint32_t                  endRange,
+            uint32_t                  batchBuffers,
+      const DxvkDescriptor**          descriptors,
+      const DxvkDescriptorCopyBuffer* buffers);
+
+    no_inline void writeSingleFallback16(
+            void*                     dst,
+      const DxvkDescriptorCopyBuffer& buffer) const;
+
+    force_inline void writeRangeDirectProbed16(
+      const DxvkDescriptorCopyRange&  range,
+      const DxvkDescriptorCopyBuffer* buffers) const;
+
     void runWorker();
 
     static void writeBufferDescriptorsGeneric(

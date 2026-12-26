@@ -1,7 +1,81 @@
 #include "dxvk_descriptor_worker.h"
 #include "dxvk_device.h"
 
+#include "../util/util_bit.h"
+
 namespace dxvk {
+
+  static force_inline void streamDescriptor16(
+          void*     dst,
+          uint32_t  dw0,
+          uint32_t  dw1,
+          uint32_t  dw2,
+          uint32_t  dw3) {
+    #if defined(DXVK_ARCH_X86) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+    __m128i v = _mm_set_epi32(int(dw3), int(dw2), int(dw1), int(dw0));
+    _mm_stream_si128(reinterpret_cast<__m128i*>(dst), v);
+    #else
+    uint32_t raw[4u] = { dw0, dw1, dw2, dw3 };
+    std::memcpy(dst, raw, sizeof(raw));
+    #endif
+  }
+
+
+  static force_inline void streamCopy16(void* dst, const void* src) {
+    #if defined(DXVK_ARCH_X86) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+    _mm_stream_si128(reinterpret_cast<__m128i*>(dst),
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
+    #else
+    std::memcpy(dst, src, 16u);
+    #endif
+  }
+
+
+  static force_inline void streamZero16(void* dst) {
+    #if defined(DXVK_ARCH_X86) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+    _mm_stream_si128(reinterpret_cast<__m128i*>(dst), _mm_setzero_si128());
+    #else
+    std::memset(dst, 0, 16u);
+    #endif
+  }
+
+
+  static force_inline void streamZeroTail(void* dst, size_t size) {
+    auto* ptr = reinterpret_cast<char*>(dst);
+
+    #if defined(DXVK_ARCH_X86) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+    __m128i zero = _mm_setzero_si128();
+
+    while (size >= 16u) {
+      _mm_stream_si128(reinterpret_cast<__m128i*>(ptr), zero);
+      ptr += 16u;
+      size -= 16u;
+    }
+
+    if (size >= 8u) {
+      #if defined(DXVK_ARCH_X86_64)
+      _mm_stream_si64(reinterpret_cast<long long int*>(ptr), 0ll);
+      #else
+      auto* p32 = reinterpret_cast<int*>(ptr);
+      _mm_stream_si32(p32 + 0u, 0);
+      _mm_stream_si32(p32 + 1u, 0);
+      #endif
+      ptr += 8u;
+      size -= 8u;
+    }
+
+    if (size >= 4u) {
+      _mm_stream_si32(reinterpret_cast<int*>(ptr), 0);
+      ptr += 4u;
+      size -= 4u;
+    }
+
+    if (unlikely(size > 0u))
+      std::memset(ptr, 0, size);
+    #else
+    std::memset(ptr, 0, size);
+    #endif
+  }
 
   DxvkDescriptorCopyWorker::DxvkDescriptorCopyWorker(const Rc<DxvkDevice>& device)
   : m_device        (device),
@@ -287,10 +361,99 @@ namespace dxvk {
   }
 
 
-  void DxvkDescriptorCopyWorker::processBlock(Block& block) {
-    // Local memory for uniform buffer descriptors batched across ranges
+  no_inline void DxvkDescriptorCopyWorker::writeSingleFallback16(
+          void*                     dst,
+    const DxvkDescriptorCopyBuffer& buffer) const {
+    DxvkDescriptor tempDesc;
+    m_fallbackWriteFn(this, &tempDesc, 1u, &buffer);
+    streamCopy16(dst, tempDesc.descriptor.data());
+  }
+
+
+  force_inline void DxvkDescriptorCopyWorker::writeRangeDirectProbed16(
+    const DxvkDescriptorCopyRange&  range,
+    const DxvkDescriptorCopyBuffer* buffers) const {
+    const auto& layout = m_probedRawBuffer;
+    const uint32_t alignMask = layout.sizeAlign - 1u;
+    const uint32_t maxAlignedSize = UINT32_MAX - alignMask;
+
+    constexpr uint64_t ProbedVaMask = 0x0000FFFFFFFFFFF0ull;
+
+    auto* dstBase = reinterpret_cast<char*>(range.descriptorMemory);
+
+    for (uint32_t j = 0u; j < range.bufferCount; j++) {
+      const auto& buffer = buffers[j];
+      char* dst = dstBase + uint32_t(buffer.indexInSet) * 16u;
+
+      const bool isUbo = buffer.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      const bool supportedType = isUbo
+        || buffer.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+
+      if (unlikely(!supportedType
+                || (buffer.size
+                 && (!buffer.gpuAddress
+                  || (buffer.gpuAddress & ~ProbedVaMask) != 0u
+                  || buffer.size > maxAlignedSize)))) {
+        writeSingleFallback16(dst, buffer);
+        continue;
+      }
+
+      if (likely(buffer.size)) {
+        const auto& typeLayout = isUbo ? layout.ubo : layout.ssbo;
+        const uint64_t maskedVa = buffer.gpuAddress & typeLayout.vaAndMask;
+        const uint32_t dw0 = uint32_t(maskedVa);
+        const uint32_t dw1 = (uint32_t(maskedVa >> 32u) & 0xFFFFu) | typeLayout.dw1Mask;
+        const uint32_t dw2 = (buffer.size + alignMask) & ~alignMask;
+        const uint32_t dw3 = typeLayout.dw3;
+
+        streamDescriptor16(dst, dw0, dw1, dw2, dw3);
+      } else {
+        streamZero16(dst);
+      }
+    }
+
+    const size_t writtenBytes = size_t(range.descriptorCount) * 16u;
+    const size_t totalBytes = size_t(range.layout->getMemorySize());
+
+    if (totalBytes > writtenBytes)
+      streamZeroTail(dstBase + writtenBytes, totalBytes - writtenBytes);
+  }
+
+
+  no_inline void DxvkDescriptorCopyWorker::processRangeBatchFallback(
+    const Block&                    block,
+          uint32_t                  startRange,
+          uint32_t                  endRange,
+          uint32_t                  batchBuffers,
+    const DxvkDescriptor**          descriptors,
+    const DxvkDescriptorCopyBuffer* buffers) {
+    // Keep the 36 KiB scratch array out of processBlock's frame so the
+    // hot path stays free of stack probes and 288-byte stride L1D thrash.
     std::array<DxvkDescriptor, MaxNumUniformBufferSlots> scratchDescriptors;
 
+    if (batchBuffers > 0u) {
+      m_writeBufferDescriptorsFn(this,
+        scratchDescriptors.data(), batchBuffers, buffers);
+    }
+
+    uint32_t scratchOffset = 0u;
+
+    for (uint32_t r = startRange; r < endRange; r++) {
+      const auto& range = block.ranges[r];
+
+      for (uint32_t j = 0u; j < range.bufferCount; j++)
+        descriptors[buffers[j].indexInSet] = &scratchDescriptors[scratchOffset + j];
+
+      range.layout->update(range.descriptorMemory, descriptors);
+
+      descriptors += range.descriptorCount;
+      buffers += range.bufferCount;
+      scratchOffset += range.bufferCount;
+    }
+  }
+
+
+  void DxvkDescriptorCopyWorker::processBlock(Block& block) {
     DxvkDescriptorCopy e = { };
     e.descriptors = block.descriptors.data();
     e.buffers = block.buffers.data();
@@ -298,11 +461,38 @@ namespace dxvk {
     uint32_t i = 0u;
 
     while (i < block.rangeCount) {
+      const auto& firstRange = block.ranges[i];
+
+      if (firstRange.bufferCount == 0u) {
+        firstRange.layout->update(firstRange.descriptorMemory, e.descriptors);
+        e.descriptors += firstRange.descriptorCount;
+        i += 1u;
+        continue;
+      }
+
+      if (likely(m_probedRawBuffer.valid)
+       && firstRange.bufferCount == firstRange.descriptorCount
+       && firstRange.layout->isContiguousRawBuffer16()) {
+        writeRangeDirectProbed16(firstRange, e.buffers);
+        e.descriptors += firstRange.descriptorCount;
+        e.buffers += firstRange.bufferCount;
+        i += 1u;
+        continue;
+      }
+
       uint32_t batchEnd = i;
       uint32_t batchBuffers = 0u;
 
       while (batchEnd < block.rangeCount) {
-        const uint32_t nextBuffers = block.ranges[batchEnd].bufferCount;
+        const auto& nextRange = block.ranges[batchEnd];
+
+        if (m_probedRawBuffer.valid
+         && nextRange.bufferCount > 0u
+         && nextRange.bufferCount == nextRange.descriptorCount
+         && nextRange.layout->isContiguousRawBuffer16())
+          break;
+
+        const uint32_t nextBuffers = nextRange.bufferCount;
 
         if (batchBuffers > 0u && batchBuffers + nextBuffers > MaxNumUniformBufferSlots)
           break;
@@ -314,24 +504,11 @@ namespace dxvk {
           break;
       }
 
-      if (batchBuffers > 0u) {
-        m_writeBufferDescriptorsFn(this,
-          scratchDescriptors.data(), batchBuffers, e.buffers);
-      }
-
-      uint32_t scratchOffset = 0u;
+      processRangeBatchFallback(block, i, batchEnd, batchBuffers, e.descriptors, e.buffers);
 
       for (uint32_t r = i; r < batchEnd; r++) {
-        const auto& range = block.ranges[r];
-
-        for (uint32_t j = 0u; j < range.bufferCount; j++)
-          e.descriptors[e.buffers[j].indexInSet] = &scratchDescriptors[scratchOffset + j];
-
-        range.layout->update(range.descriptorMemory, e.descriptors);
-
-        e.descriptors += range.descriptorCount;
-        e.buffers += range.bufferCount;
-        scratchOffset += range.bufferCount;
+        e.descriptors += block.ranges[r].descriptorCount;
+        e.buffers += block.ranges[r].bufferCount;
       }
 
       i = batchEnd;

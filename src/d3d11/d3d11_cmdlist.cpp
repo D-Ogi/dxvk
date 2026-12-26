@@ -13,7 +13,7 @@ namespace dxvk {
   
   
   D3D11CommandList::~D3D11CommandList() {
-    
+
   }
   
   
@@ -89,7 +89,8 @@ namespace dxvk {
 
 
   void D3D11CommandList::EmitToCsThread(
-    const D3D11ChunkDispatchProc& DispatchProc) {
+          D3D11ChunkDispatchFn  DispatchFn,
+          void*                 pContext) {
     for (const auto& query : m_queries)
       query->DoDeferredEnd();
 
@@ -101,8 +102,8 @@ namespace dxvk {
       if (j < m_resources.size() && m_resources[j].chunkId == i)
         flushType = GpuFlushType::ImplicitStrongHint;
 
-      // Dispatch the chunk and capture its sequence number
-      uint64_t seq = DispatchProc(DxvkCsChunkRef(m_chunks[i].chunk), m_chunks[i].cost, flushType);
+      // Dispatch the chunk by const ref and capture its sequence number
+      uint64_t seq = DispatchFn(pContext, m_chunks[i].chunk, m_chunks[i].cost, flushType);
 
       // Track resource sequence numbers for the added chunk
       while (j < m_resources.size() && m_resources[j].chunkId == i)
