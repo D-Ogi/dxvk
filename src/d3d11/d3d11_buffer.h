@@ -189,6 +189,14 @@ namespace dxvk {
       return m_mapPtr;
     }
 
+    void SetMapPtr(void* pData) {
+      m_mapPtr = pData;
+    }
+
+    bool CanUseCbBumpRing() const {
+      return m_canUseCbBumpRing;
+    }
+
     /**
      * \brief bc250 (BD-309): reads the map pointer of the current storage again
      *
@@ -197,7 +205,7 @@ namespace dxvk {
      */
     void RefreshMapPtr() {
       if (m_buffer != nullptr)
-        m_mapPtr = m_buffer->storage()->mapPtr();
+        m_mapPtr = m_buffer->mapPtr(0u);
     }
 
     D3D10Buffer* GetD3D10Iface() {
@@ -263,6 +271,7 @@ namespace dxvk {
     uint64_t                      m_seq = 0ull;
 
     void*                         m_mapPtr = nullptr;
+    bool                          m_canUseCbBumpRing = false;
 
     D3D11DXGIResource             m_resource;
     D3D10Buffer                   m_d3d10;

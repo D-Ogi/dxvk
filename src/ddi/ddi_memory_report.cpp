@@ -54,6 +54,8 @@ namespace dxvk::ddi {
     // The DXVK objects whose memory the resource owns: the buffer, or the image and the mapped buffers
     Rc<DxvkPagedResource> primary;
     DxvkResourceAllocation* primaryStorage = nullptr;
+    VkDeviceSize primarySubOffset = 0u;
+    VkDeviceSize primarySubSize   = 0u;
     DxvkBuffer* keeper = nullptr;
     D3D11CommonTexture* texture = nullptr;
     bool renames = false;
@@ -71,6 +73,10 @@ namespace dxvk::ddi {
 
       renames = buffer->Desc()->Usage == D3D11_USAGE_DYNAMIC;
       primaryStorage = object->storage().ptr();
+      if (object->isSharedStorage()) {
+        primarySubOffset = object->storageOffset();
+        primarySubSize   = object->info().size;
+      }
       keeper = object->info().retainedStorages ? object.ptr() : nullptr;
       primary = object;
     } else {
@@ -114,7 +120,7 @@ namespace dxvk::ddi {
     Record& r = *entry->second;
 
     if (primary != nullptr)
-      r.slots[0].Attach(primary.ptr(), primaryStorage, false);
+      r.slots[0].Attach(primary.ptr(), primaryStorage, false, primarySubOffset, primarySubSize);
 
     for (UINT32 i = 1u; i < r.count; i++) {
       Rc<DxvkBuffer> buffer = texture->GetMappedBuffer(i - 1u);
@@ -239,12 +245,14 @@ namespace dxvk::ddi {
 
   void MemoryReporter::Slot::storageChanged(
           DxvkPagedResource&        resource,
-          DxvkResourceAllocation*   storage) {
-    if (unlikely(storage == currentStorage))
+          DxvkResourceAllocation*   storage,
+          VkDeviceSize              subOffset,
+          VkDeviceSize              subSize) {
+    if (unlikely(storage == currentStorage && subOffset == currentSubOffset))
       return;
 
     if (unlikely(keeper != nullptr)) {
-      storageChangedKeeper(storage);
+      storageChangedKeeper(storage, subOffset, subSize);
       return;
     }
 
@@ -255,6 +263,9 @@ namespace dxvk::ddi {
     // Outlining keeper/slow/event paths keeps this fast path free of XMM spills.
     if (likely(storage != nullptr)) {
       DxvkResourceMemoryInfo info = storage->getMemoryInfo();
+      info.offset += subOffset;
+      if (unlikely(subSize != 0u))
+        info.size = subSize;
 
       if (likely(info.memory == memory && info.memory != VK_NULL_HANDLE)) {
         UINT32 flags = record->renames ? BC250_DXVK_MEMORY_RENAMED : 0u;
@@ -267,6 +278,7 @@ namespace dxvk::ddi {
           UINT64 oldOffset = current.offset;
           current.offset = info.offset;
           currentStorage = storage;
+          currentSubOffset = subOffset;
 
           m_inlineShared.offset.store(info.offset, std::memory_order_relaxed);
           LightFence();
@@ -280,7 +292,7 @@ namespace dxvk::ddi {
       }
     }
 
-    storageChangedSlow(storage);
+    storageChangedSlow(storage, subOffset, subSize);
   }
 
 
@@ -291,9 +303,15 @@ namespace dxvk::ddi {
   }
 
 
-  no_inline void MemoryReporter::Slot::storageChangedSlow(DxvkResourceAllocation* storage) {
+  no_inline void MemoryReporter::Slot::storageChangedSlow(
+          DxvkResourceAllocation*   storage,
+          VkDeviceSize              subOffset,
+          VkDeviceSize              subSize) {
     if (likely(storage != nullptr)) {
       DxvkResourceMemoryInfo info = storage->getMemoryInfo();
+      info.offset += subOffset;
+      if (unlikely(subSize != 0u))
+        info.size = subSize;
 
       if (likely(info.memory != VK_NULL_HANDLE)) {
         const auto* statePtr = record->reporter->m_freeState;
@@ -311,6 +329,7 @@ namespace dxvk::ddi {
           UINT64 oldOffset = current.offset;
           current.offset = info.offset;
           currentStorage = storage;
+          currentSubOffset = subOffset;
 
           m_inlineShared.offset.store(info.offset, std::memory_order_relaxed);
           LightFence();
@@ -334,6 +353,7 @@ namespace dxvk::ddi {
         }
 
         currentStorage = storage;
+        currentSubOffset = subOffset;
         Publish();
         record->reporter->Changed(*record, oldMapping, current);
         return;
@@ -346,12 +366,16 @@ namespace dxvk::ddi {
     memoryBytes = 0u;
     current = Mapping();
     currentStorage = storage;
+    currentSubOffset = 0u;
     Publish();
     record->reporter->Changed(*record, oldMapping, current);
   }
 
 
-  no_inline void MemoryReporter::Slot::storageChangedKeeper(DxvkResourceAllocation* storage) {
+  no_inline void MemoryReporter::Slot::storageChangedKeeper(
+          DxvkResourceAllocation*   storage,
+          VkDeviceSize              subOffset,
+          VkDeviceSize              subSize) {
     Instance old = { currentStorage, memory, current };
 
     // A kept storage that is mapped already gets no MAP: its instance stays as it is
@@ -372,11 +396,12 @@ namespace dxvk::ddi {
       memoryBytes      = current.bytes;
       kept[found]      = kept[--keptCount];
     } else {
-      current = Resolve(storage, record->renames);
+      current = Resolve(storage, record->renames, subOffset, subSize);
       mapped  = current;
     }
 
     currentStorage = storage;
+    currentSubOffset = subOffset;
 
     // A retired kept storage stays mapped: the buffer can use it again, and the test of the logging counts the
     // instances of a rename only while more than one is mapped. Any other retired storage gets UNMAP.
@@ -429,7 +454,12 @@ namespace dxvk::ddi {
   }
 
 
-  void MemoryReporter::Slot::Attach(DxvkPagedResource* object, DxvkResourceAllocation* storage, bool renamed) {
+  void MemoryReporter::Slot::Attach(
+          DxvkPagedResource*        object,
+          DxvkResourceAllocation*   storage,
+          bool                      renamed,
+          VkDeviceSize              subOffset,
+          VkDeviceSize              subSize) {
     this->object = object;
     this->memory = VK_NULL_HANDLE;
     this->memoryAllocation = 0u;
@@ -438,8 +468,9 @@ namespace dxvk::ddi {
     this->memoryCacheCount = 0u;
     this->keptCount = 0u;
 
-    current = Resolve(storage, renamed);
+    current = Resolve(storage, renamed, subOffset, subSize);
     currentStorage = storage;
+    currentSubOffset = subOffset;
     Publish();
 
     object->setStorageObserver(this);
@@ -459,6 +490,7 @@ namespace dxvk::ddi {
     memoryCacheCount = 0u;
     current = Mapping();
     currentStorage = nullptr;
+    currentSubOffset = 0u;
     keptCount = 0u;
     Publish();
   }
@@ -522,13 +554,20 @@ namespace dxvk::ddi {
   }
 
 
-  MemoryReporter::Mapping MemoryReporter::Slot::Resolve(DxvkResourceAllocation* storage, bool renamed) {
+  MemoryReporter::Mapping MemoryReporter::Slot::Resolve(
+          DxvkResourceAllocation*   storage,
+          bool                      renamed,
+          VkDeviceSize              subOffset,
+          VkDeviceSize              subSize) {
     Mapping result = { };
 
     if (!storage)
       return result;
 
     DxvkResourceMemoryInfo info = storage->getMemoryInfo();
+    info.offset += subOffset;
+    if (unlikely(subSize != 0u))
+      info.size = subSize;
 
     if (!info.memory) {
       memory = VK_NULL_HANDLE;

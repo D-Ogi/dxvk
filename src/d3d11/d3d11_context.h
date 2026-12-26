@@ -30,6 +30,120 @@ namespace dxvk {
   struct D3D11ContextObjectForwarder;
 
   /**
+   * \brief Linear bump-ring suballocation slice for small dynamic constant buffers
+   */
+  struct D3D11SmallCbBumpSlice {
+    DxvkResourceAllocation* slab   = nullptr;
+    void*                   mapPtr = nullptr;
+    uint32_t                offset = 0u;
+  };
+
+
+  /**
+   * \brief Per-context linear bump ring for small dynamic constant buffers
+   *
+   * Suballocates aligned slices (<= 4 KiB) from a single 512 KiB host-visible
+   * slab without touching DxvkLocalAllocationCache or allocator mutexes.
+   * When the current slab fills, a fresh 512 KiB slab is allocated and the
+   * old slab retires naturally via command-list tracking.
+   */
+  class D3D11SmallCbBumpRing {
+  public:
+    static constexpr uint32_t SlabSize     = 512u << 10u;
+    static constexpr uint32_t MaxSliceSize = 4096u;
+    static constexpr uint32_t MaxAlignment = 256u;
+
+    D3D11SmallCbBumpRing() = default;
+
+    void init(
+      const Rc<DxvkDevice>&         device,
+            VkMemoryPropertyFlags   memoryFlags) {
+      m_device = device;
+      m_memoryFlags = memoryFlags;
+
+      VkDeviceSize rawAlign = device->properties().core.properties.limits.minUniformBufferOffsetAlignment;
+      uint32_t align = uint32_t(std::max<VkDeviceSize>(64u, rawAlign));
+
+      // Require alignment <= GlobalBufferAlignment (256 B) so every chunk-suballocated
+      // 512 KiB slab base offset is already aligned to m_alignment.
+      if (align <= MaxAlignment && (align & (align - 1u)) == 0u)
+        m_alignment = align;
+      else
+        m_alignment = 0u;
+    }
+
+    void reset() {
+      m_slab   = nullptr;
+      m_mapPtr = nullptr;
+      m_offset = 0u;
+      m_size   = 0u;
+    }
+
+    uint32_t alignment() const {
+      return m_alignment;
+    }
+
+    force_inline D3D11SmallCbBumpSlice alloc(uint32_t size) {
+      if (unlikely(!m_alignment || !size || size > MaxSliceSize || m_device->isOomInjectionEnabled()))
+        return { };
+
+      const uint32_t mask = m_alignment - 1u;
+      const uint32_t alignedSize = (size + mask) & ~mask;
+
+      if (unlikely(m_offset + alignedSize > m_size)) {
+        if (unlikely(!allocateSlab()))
+          return { };
+      }
+
+      const uint32_t subOffset = m_offset;
+      m_offset = subOffset + alignedSize;
+
+      return { m_slab.ptr(), m_mapPtr + subOffset, subOffset };
+    }
+
+  private:
+    no_inline bool allocateSlab() {
+      VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+      info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                 | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+                 | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+      info.size = SlabSize;
+      m_device->getSharingMode().fill(info);
+
+      DxvkAllocationInfo allocInfo = { };
+      allocInfo.properties = m_memoryFlags;
+
+      Rc<DxvkResourceAllocation> slab;
+      try {
+        slab = m_device->createBufferAllocation(info, allocInfo);
+      } catch (const DxvkError&) {
+        return false;
+      }
+
+      if (unlikely(!slab || !slab->mapPtr()
+                || slab->isDedicatedMemory()
+                || (slab->getBufferInfo().offset & (m_alignment - 1u)) != 0u))
+        return false;
+
+      m_slab   = std::move(slab);
+      m_mapPtr = reinterpret_cast<char*>(m_slab->mapPtr());
+      m_offset = 0u;
+      m_size   = SlabSize;
+      return true;
+    }
+
+    Rc<DxvkDevice>             m_device;
+    VkMemoryPropertyFlags      m_memoryFlags = 0u;
+    uint32_t                   m_alignment   = 0u;
+    Rc<DxvkResourceAllocation> m_slab;
+    char*                      m_mapPtr      = nullptr;
+    uint32_t                   m_offset      = 0u;
+    uint32_t                   m_size        = 0u;
+  };
+
+
+  /**
    * \brief Object forwarder for immediate contexts
    *
    * Binding methods can use this to efficiently bind objects
@@ -824,6 +938,7 @@ namespace dxvk {
     uint64_t                    m_estimatedCost = 0u;
 
     DxvkLocalAllocationCache    m_allocationCache;
+    D3D11SmallCbBumpRing        m_cbBumpRing;
 
     D3D11ShaderStageState<Rc<DxvkBuffer>> m_instanceData;
 

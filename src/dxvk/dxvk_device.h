@@ -202,6 +202,26 @@ namespace dxvk {
     }
 
     /**
+     * \brief Queries whether test out-of-memory injection is armed
+     * \returns \c true if OOM injection is enabled on the memory allocator
+     */
+    bool isOomInjectionEnabled() {
+      return m_objects.memoryManager().isOomInjectionEnabled();
+    }
+
+    /**
+     * \brief Allocates raw buffer backing storage directly from the memory allocator
+     * \param [in] createInfo Vulkan buffer creation info
+     * \param [in] allocationInfo Allocation flags and memory properties
+     * \returns Allocated buffer storage
+     */
+    Rc<DxvkResourceAllocation> createBufferAllocation(
+      const VkBufferCreateInfo&       createInfo,
+      const DxvkAllocationInfo&       allocationInfo) {
+      return m_objects.memoryManager().createBufferResource(createInfo, allocationInfo, nullptr);
+    }
+
+    /**
      * \brief Vulkan device functions
      * \returns Vulkan device functions
      */

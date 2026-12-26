@@ -428,6 +428,15 @@ namespace dxvk {
       return m_initializer->GetPendingFlag();
     }
 
+    void SetMemoryReportingFlag(const std::atomic<bool>* flag) {
+      m_memoryReportingEnabled = flag;
+    }
+
+    bool IsMemoryReportingEnabled() const {
+      return unlikely(m_memoryReportingEnabled != nullptr)
+          && unlikely(m_memoryReportingEnabled->load(std::memory_order_relaxed));
+    }
+
     void SubmitInitCommands() {
       m_initializer->Submit();
     }
@@ -537,6 +546,7 @@ namespace dxvk {
 
     D3D11Initializer*               m_initializer = nullptr;
     D3D10Device*                    m_d3d10Device = nullptr;
+    const std::atomic<bool>*        m_memoryReportingEnabled = nullptr;
 
     D3D11StateObjectSet<D3D11BlendState>        m_bsStateObjects;
     D3D11StateObjectSet<D3D11DepthStencilState> m_dsStateObjects;

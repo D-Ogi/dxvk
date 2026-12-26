@@ -73,6 +73,11 @@ namespace dxvk::ddi {
       m_freeState = State;
     }
 
+    // Fast read-only pointer to the reporting-enabled atomic flag.
+    const std::atomic<bool>* EnabledFlag() const {
+      return &m_enabled;
+    }
+
     // Tracked resources, for the host test
     size_t TrackedCount() const;
 
@@ -134,7 +139,9 @@ namespace dxvk::ddi {
 
       void storageChanged(
               DxvkPagedResource&        resource,
-              DxvkResourceAllocation*   storage) override;
+              DxvkResourceAllocation*   storage,
+              VkDeviceSize              subOffset = 0u,
+              VkDeviceSize              subSize = 0u) override;
 
       void helperChanged(
               uint32_t                  index,
@@ -150,7 +157,12 @@ namespace dxvk::ddi {
       void Reserve(DxvkBuffer* keeper);
 
       // Device thread
-      void Attach(DxvkPagedResource* object, DxvkResourceAllocation* storage, bool renamed);
+      void Attach(
+              DxvkPagedResource*        object,
+              DxvkResourceAllocation*   storage,
+              bool                      renamed,
+              VkDeviceSize              subOffset = 0u,
+              VkDeviceSize              subSize = 0u);
 
       void Detach();
 
@@ -165,6 +177,7 @@ namespace dxvk::ddi {
       // of recently resolved memory objects; and the kept storages that are mapped
       Mapping                 current = { };
       const DxvkResourceAllocation* currentStorage = nullptr;
+      VkDeviceSize            currentSubOffset = 0u;
       VkDeviceMemory          memory  = VK_NULL_HANDLE;
       UINT64                  memoryAllocation = 0u;
       UINT64                  memoryBytes = 0u;
@@ -178,15 +191,25 @@ namespace dxvk::ddi {
 
     private:
 
-      no_inline void storageChangedSlow(DxvkResourceAllocation* storage);
+      no_inline void storageChangedSlow(
+              DxvkResourceAllocation*   storage,
+              VkDeviceSize              subOffset,
+              VkDeviceSize              subSize);
 
-      no_inline void storageChangedKeeper(DxvkResourceAllocation* storage);
+      no_inline void storageChangedKeeper(
+              DxvkResourceAllocation*   storage,
+              VkDeviceSize              subOffset,
+              VkDeviceSize              subSize);
 
       no_inline void emitOffsetChanged(UINT64 oldOffset);
 
       UINT64 ResolveMemoryHandle(VkDeviceMemory mem, uint64_t epoch, UINT64& outBytes);
 
-      Mapping Resolve(DxvkResourceAllocation* storage, bool renamed);
+      Mapping Resolve(
+              DxvkResourceAllocation*   storage,
+              bool                      renamed,
+              VkDeviceSize              subOffset = 0u,
+              VkDeviceSize              subSize = 0u);
 
       void Publish();
 

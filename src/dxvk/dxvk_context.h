@@ -941,6 +941,19 @@ namespace dxvk {
             Rc<DxvkResourceAllocation>&& slice);
 
     /**
+     * \brief Invalidates a plain uniform buffer using a shared bump-ring slab sub-range
+     *
+     * Caller guarantees \p slab stays alive across the call.
+     * \param [in] buffer Plain uniform buffer to invalidate
+     * \param [in] slab Shared host-visible slab allocation
+     * \param [in] subOffset Aligned byte offset within \p slab
+     */
+    void invalidateBufferSlice(
+            DxvkBuffer*               buffer,
+            DxvkResourceAllocation*   slab,
+            uint32_t                  subOffset);
+
+    /**
      * \brief Ensures that buffer will not be relocated
      *
      * This guarantees that the buffer's GPU address remains the same
@@ -1404,6 +1417,7 @@ namespace dxvk {
     uint64_t                m_submitWaitId = 0u;
     uint64_t                m_submitLastId = 0u;
     Rc<DxvkFence>           m_trackingFence;
+    DxvkResourceAllocation* m_lastTrackedSharedSlab = nullptr;
 
     uint32_t                m_renderPassIndex = 0u;
     uint32_t                m_unsynchronizedDrawCount = 0u;

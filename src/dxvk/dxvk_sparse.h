@@ -459,7 +459,9 @@ namespace dxvk {
      */
     virtual void storageChanged(
             DxvkPagedResource&        resource,
-            DxvkResourceAllocation*   storage) = 0;
+            DxvkResourceAllocation*   storage,
+            VkDeviceSize              subOffset = 0u,
+            VkDeviceSize              subSize = 0u) = 0;
 
     /**
      * \brief The owner of the resource uses a further resource

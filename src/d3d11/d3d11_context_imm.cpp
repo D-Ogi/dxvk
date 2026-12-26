@@ -49,6 +49,7 @@ namespace dxvk {
     if (this_thread::isInModuleDetachment())
       return;
 
+    m_cbBumpRing.reset();
     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
     SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
     SynchronizeDevice();
@@ -390,6 +391,70 @@ namespace dxvk {
   }
 
 
+  bool D3D11ImmediateContext::TryEmitInlineInvalidateBufferSlice(
+          D3D11Buffer*                pResource,
+          DxvkResourceAllocation*     slab,
+          uint32_t                    subOffset) {
+    if (!m_csThread.isInline() || unlikely(IsInlineLockedByCurrentThread()))
+      return false;
+
+    DxvkBuffer* rawBuf = pResource->GetBufferPtr();
+
+    bool alreadyPinnedBuf = false;
+    for (uint32_t i = 0u; i < m_inlinePinnedBufferCount; i++) {
+      if (m_inlinePinnedBuffers[i].ptr() == rawBuf) {
+        alreadyPinnedBuf = true;
+        break;
+      }
+    }
+
+    bool alreadyPinnedSlab = false;
+    for (uint32_t i = 0u; i < m_inlinePinnedSlabCount; i++) {
+      if (m_inlinePinnedSlabs[i].ptr() == slab) {
+        alreadyPinnedSlab = true;
+        break;
+      }
+    }
+
+    if (unlikely((!alreadyPinnedBuf && m_inlinePinnedBufferCount >= InlinePinnedBufferCount)
+              || (!alreadyPinnedSlab && m_inlinePinnedSlabCount >= InlinePinnedBufferCount)))
+      return false;
+
+    if (unlikely(m_csDataType != D3D11CmdType::None)) {
+      m_csData = nullptr;
+      m_csDataType = D3D11CmdType::None;
+    }
+
+    auto cmd = [
+      cBuffer = rawBuf,
+      cSlab   = slab,
+      cOffset = subOffset
+    ] (DxvkContext* ctx) {
+      ctx->invalidateBufferSlice(cBuffer, cSlab, cOffset);
+    };
+
+    if (likely(m_csChunk->push(cmd))) {
+      if (unlikely(!alreadyPinnedBuf))
+        m_inlinePinnedBuffers[m_inlinePinnedBufferCount++] = pResource->GetBuffer();
+      if (unlikely(!alreadyPinnedSlab))
+        m_inlinePinnedSlabs[m_inlinePinnedSlabCount++] = Rc<DxvkResourceAllocation>(slab);
+      return true;
+    }
+
+    FlushCsChunkInternal();
+
+    if (likely(!IsInlineLockedByCurrentThread()))
+      ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+
+    // Pin after FlushCsChunkInternal + ConsiderFlush so both rawBuf and slab
+    // are guaranteed pinned to the exact fresh chunk that receives cmd.
+    m_inlinePinnedBuffers[m_inlinePinnedBufferCount++] = pResource->GetBuffer();
+    m_inlinePinnedSlabs[m_inlinePinnedSlabCount++] = Rc<DxvkResourceAllocation>(slab);
+    m_csChunk->push(cmd);
+    return true;
+  }
+
+
   HRESULT D3D11ImmediateContext::MapBuffer(
           D3D11Buffer*                pResource,
           D3D11_MAP                   MapType,
@@ -407,6 +472,46 @@ namespace dxvk {
     VkDeviceSize bufferSize = pResource->Desc()->ByteWidth;
 
     if (likely(MapType == D3D11_MAP_WRITE_DISCARD)) {
+      // Fast path for small plain dynamic constant buffers when memory reporting
+      // is off: bump-allocate from the context's 512 KiB linear slab ring.
+      if (likely(pResource->CanUseCbBumpRing() && !m_parent->IsMemoryReportingEnabled())) {
+        D3D11SmallCbBumpSlice bump = m_cbBumpRing.alloc(uint32_t(bufferSize));
+
+        if (likely(bump.slab != nullptr)) {
+          pResource->SetMapPtr(bump.mapPtr);
+          pMappedResource->pData      = bump.mapPtr;
+          pMappedResource->RowPitch   = bufferSize;
+          pMappedResource->DepthPitch = bufferSize;
+
+          if (m_csChunk->empty()
+           && m_csDataType == D3D11CmdType::None
+           && likely(!m_initHasPending->load(std::memory_order_acquire))
+           && m_csThread.executeInlineDirect([
+                cBuffer = pResource->GetBufferPtr(),
+                cSlab   = bump.slab,
+                cOffset = bump.offset
+              ] (DxvkContext* ctx) {
+                ctx->invalidateBufferSlice(cBuffer, cSlab, cOffset);
+              })) {
+            m_directInlineCmdCount += 1u;
+
+            if (unlikely((m_directInlineCmdCount & 511u) == 0u)
+             && likely(!IsInlineLockedByCurrentThread()))
+              ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+          } else if (!TryEmitInlineInvalidateBufferSlice(pResource, bump.slab, bump.offset)) {
+            EmitCs([
+              cBuffer = pResource->GetBuffer(),
+              cSlab   = Rc<DxvkResourceAllocation>(bump.slab),
+              cOffset = bump.offset
+            ] (DxvkContext* ctx) {
+              ctx->invalidateBufferSlice(cBuffer.ptr(), cSlab.ptr(), cOffset);
+            });
+          }
+
+          return S_OK;
+        }
+      }
+
       // Allocate a new backing slice for the buffer and set
       // it as the 'new' mapped slice. This assumes that the
       // only way to invalidate a buffer is by mapping it.
@@ -1254,9 +1359,9 @@ namespace dxvk {
 
 
   void D3D11ImmediateContext::EmitCsChunkInPlace(DxvkCsChunkRef& chunk) {
-    // Move chunk-pinned buffers onto the stack so they remain alive across
-    // synchronous inline execution (including on exceptions or re-entrant
-    // chunk recording) and release once the chunk completes.
+    // Move chunk-pinned buffers and bump-ring slabs onto the stack so they
+    // remain alive across synchronous inline execution (including on exceptions
+    // or re-entrant chunk recording) and release once the chunk completes.
     std::array<Rc<DxvkBuffer>, InlinePinnedBufferCount> pinnedBuffers;
     uint32_t pinnedCount = m_inlinePinnedBufferCount;
 
@@ -1264,6 +1369,15 @@ namespace dxvk {
       for (uint32_t i = 0u; i < pinnedCount; i++)
         pinnedBuffers[i] = std::move(m_inlinePinnedBuffers[i]);
       m_inlinePinnedBufferCount = 0u;
+    }
+
+    std::array<Rc<DxvkResourceAllocation>, InlinePinnedBufferCount> pinnedSlabs;
+    uint32_t pinnedSlabCount = m_inlinePinnedSlabCount;
+
+    if (unlikely(pinnedSlabCount != 0u)) {
+      for (uint32_t i = 0u; i < pinnedSlabCount; i++)
+        pinnedSlabs[i] = std::move(m_inlinePinnedSlabs[i]);
+      m_inlinePinnedSlabCount = 0u;
     }
 
     if (unlikely(m_initHasPending->load(std::memory_order_acquire))

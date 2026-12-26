@@ -73,6 +73,15 @@ namespace dxvk {
       m_buffer = m_parent->GetDXVKDevice()->createBuffer(info, memoryFlags);
       m_cookie = m_buffer->cookie();
       m_mapPtr = m_buffer->mapPtr(0);
+      m_canUseCbBumpRing = !info.dedicatedStorage
+        && pDesc->Usage == D3D11_USAGE_DYNAMIC
+        && pDesc->BindFlags == D3D11_BIND_CONSTANT_BUFFER
+        && pDesc->MiscFlags == 0u
+        && pDesc->ByteWidth > 0u
+        && pDesc->ByteWidth <= 4096u
+        && m_buffer != nullptr
+        && m_buffer->isPlainUniformBuffer()
+        && (m_buffer->memFlags() & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     } else {
       m_sparseAllocator = m_parent->GetDXVKDevice()->createSparsePageAllocator();
       m_sparseAllocator->setCapacity(info.size / SparseMemoryPageSize);

@@ -96,13 +96,16 @@ namespace dxvk {
 
   Rc<DxvkResourceAllocation> DxvkBuffer::assignStorage(Rc<DxvkResourceAllocation>&& slice) {
     Rc<DxvkResourceAllocation> old = std::move(m_storage);
+    const bool oldWasShared = m_sharedStorage;
 
     m_storage = std::move(slice);
+    m_sharedStorage = false;
+    m_storageOffset = 0u;
 
     if (likely(m_storage != old)) {
       m_storage->assignResource(cookie());
 
-      if (likely(old))
+      if (likely(old && !oldWasShared))
         old->assignResource(0u);
     }
 
@@ -125,7 +128,36 @@ namespace dxvk {
 
     // bc250 (BD-373): UMD allocation logging
     if (unlikely(m_storageObserver))
-      m_storageObserver->storageChanged(*this, m_storage.ptr());
+      m_storageObserver->storageChanged(*this, m_storage.ptr(), 0u, 0u);
+
+    return old;
+  }
+
+
+  Rc<DxvkResourceAllocation> DxvkBuffer::assignSharedStorage(
+          Rc<DxvkResourceAllocation>&& slab,
+          uint32_t                     subOffset) {
+    Rc<DxvkResourceAllocation> old = std::move(m_storage);
+    const bool oldWasShared = m_sharedStorage;
+
+    if (likely(old && !oldWasShared))
+      old->assignResource(0u);
+
+    m_storage       = std::move(slab);
+    m_sharedStorage = true;
+    m_storageOffset = subOffset;
+
+    m_bufferInfo = m_storage->getBufferInfo();
+    m_bufferInfo.offset += subOffset;
+    m_bufferInfo.size = m_info.size;
+    m_bufferInfo.gpuAddress += subOffset;
+    if (likely(m_bufferInfo.mapPtr))
+      m_bufferInfo.mapPtr = reinterpret_cast<char*>(m_bufferInfo.mapPtr) + subOffset;
+
+    m_version += 1u;
+
+    if (unlikely(m_storageObserver))
+      m_storageObserver->storageChanged(*this, m_storage.ptr(), subOffset, m_info.size);
 
     return old;
   }

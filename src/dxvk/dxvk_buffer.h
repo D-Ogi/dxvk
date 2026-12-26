@@ -322,10 +322,10 @@ namespace dxvk {
      * \returns \c true if a map was released
      */
     bool releaseStorageMapping() {
-      if (!m_allocator->releaseMapping(*m_storage))
+      if (m_sharedStorage || !m_allocator->releaseMapping(*m_storage))
         return false;
 
-      m_bufferInfo = m_storage->getBufferInfo();
+      refreshBufferInfo();
       return true;
     }
 
@@ -335,7 +335,7 @@ namespace dxvk {
      */
     VkResult restoreStorageMapping() {
       VkResult vr = m_allocator->restoreMapping(*m_storage);
-      m_bufferInfo = m_storage->getBufferInfo();
+      refreshBufferInfo();
       return vr;
     }
 
@@ -352,11 +352,66 @@ namespace dxvk {
     Rc<DxvkResourceAllocation> assignStorage(Rc<DxvkResourceAllocation>&& slice);
 
     /**
+     * \brief Replaces backing resource with a sub-range of a shared bump-ring slab
+     *
+     * Must only be called for plain uniform buffers via \c DxvkContext::invalidateBufferSlice.
+     * \param [in] slab Shared host-visible slab allocation
+     * \param [in] subOffset Aligned byte offset within \p slab
+     * \returns Previous buffer allocation
+     */
+    Rc<DxvkResourceAllocation> assignSharedStorage(
+            Rc<DxvkResourceAllocation>&& slab,
+            uint32_t                     subOffset);
+
+    /**
+     * \brief Updates sub-offset within the currently bound shared bump-ring slab
+     *
+     * Avoids atomic refcount traffic when consecutive discards stay within the same slab.
+     * \param [in] subOffset Aligned byte offset within \c m_storage
+     */
+    force_inline void updateSharedStorageOffset(uint32_t subOffset) {
+      const int64_t delta = int64_t(subOffset) - int64_t(m_storageOffset);
+      m_storageOffset = subOffset;
+      m_bufferInfo.offset += delta;
+      m_bufferInfo.gpuAddress += delta;
+      if (likely(m_bufferInfo.mapPtr))
+        m_bufferInfo.mapPtr = reinterpret_cast<char*>(m_bufferInfo.mapPtr) + delta;
+      m_version += 1u;
+
+      if (unlikely(m_storageObserver))
+        m_storageObserver->storageChanged(*this, m_storage.ptr(), subOffset, m_info.size);
+    }
+
+    /**
      * \brief Retrieves current backing storage
      * \returns Current buffer allocation
      */
     Rc<DxvkResourceAllocation> storage() const {
       return m_storage;
+    }
+
+    /**
+     * \brief Retrieves raw pointer to current backing storage
+     * \returns Current buffer allocation pointer
+     */
+    DxvkResourceAllocation* storagePtr() const {
+      return m_storage.ptr();
+    }
+
+    /**
+     * \brief Retrieves byte sub-offset within current backing storage
+     * \returns Sub-offset in bytes (0 for non-shared allocations)
+     */
+    uint32_t storageOffset() const {
+      return m_storageOffset;
+    }
+
+    /**
+     * \brief Queries whether current storage is a shared bump-ring slab
+     * \returns \c true if backed by a shared slab sub-range
+     */
+    bool isSharedStorage() const {
+      return m_sharedStorage;
     }
 
     /**
@@ -452,8 +507,21 @@ namespace dxvk {
     bool                        m_stableAddress = false;
     bool                        m_canUseLocalCache = false;
     bool                        m_isPlainUniformBuffer = false;
+    bool                        m_sharedStorage = false;
+    uint32_t                    m_storageOffset = 0u;
     uint32_t                    m_cacheMemoryTypes = 0u;
     uint32_t                    m_cachePoolIndex = 0u;
+
+    void refreshBufferInfo() {
+      m_bufferInfo = m_storage->getBufferInfo();
+      if (unlikely(m_sharedStorage)) {
+        m_bufferInfo.offset += m_storageOffset;
+        m_bufferInfo.size = m_info.size;
+        m_bufferInfo.gpuAddress += m_storageOffset;
+        if (likely(m_bufferInfo.mapPtr))
+          m_bufferInfo.mapPtr = reinterpret_cast<char*>(m_bufferInfo.mapPtr) + m_storageOffset;
+      }
+    }
 
     DxvkResourceBufferInfo      m_bufferInfo    = { };
 

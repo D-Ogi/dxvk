@@ -92,6 +92,7 @@ namespace dxvk {
   void DxvkContext::beginRecording(const Rc<DxvkCommandList>& cmdList) {
     m_cmd = cmdList;
     m_cmd->init();
+    m_lastTrackedSharedSlab = nullptr;
 
     if (unlikely(!m_trackingId)) {
       // If this is the first command list ever, check if
@@ -123,6 +124,7 @@ namespace dxvk {
     }
 
     m_cmd->finalize();
+    m_lastTrackedSharedSlab = nullptr;
     return std::exchange(m_cmd, nullptr);
   }
 
@@ -1783,6 +1785,32 @@ namespace dxvk {
 
     if (usage & VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)
       m_flags.set(DxvkContextFlag::GpDirtyXfbBuffers);
+  }
+
+
+  void DxvkContext::invalidateBufferSlice(
+          DxvkBuffer*               buffer,
+          DxvkResourceAllocation*   slab,
+          uint32_t                  subOffset) {
+    if (unlikely(slab != m_lastTrackedSharedSlab)) {
+      m_cmd->track(Rc<DxvkResourceAllocation>(slab));
+      m_lastTrackedSharedSlab = slab;
+    }
+
+    if (likely(buffer->storagePtr() == slab)) {
+      buffer->updateSharedStorageOffset(subOffset);
+    } else {
+      Rc<DxvkResourceAllocation> prevAllocation = buffer->assignSharedStorage(
+        Rc<DxvkResourceAllocation>(slab), subOffset);
+      m_cmd->track(std::move(prevAllocation));
+    }
+
+    if (unlikely(!buffer->isPlainUniformBuffer()
+              || buffer->hasGfxStores()
+              || !buffer->isTrackedReadOnly(m_trackingId)))
+      buffer->resetTracking();
+
+    m_descriptorState.dirtyBuffers(buffer->getShaderStages());
   }
 
 

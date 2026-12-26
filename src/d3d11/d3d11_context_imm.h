@@ -224,6 +224,8 @@ namespace dxvk {
     DxvkCsChunkRef          m_spareChunk;
     std::array<Rc<DxvkBuffer>, InlinePinnedBufferCount> m_inlinePinnedBuffers;
     uint32_t                m_inlinePinnedBufferCount = 0u;
+    std::array<Rc<DxvkResourceAllocation>, InlinePinnedBufferCount> m_inlinePinnedSlabs;
+    uint32_t                m_inlinePinnedSlabCount = 0u;
 
     const std::atomic<bool>* m_initHasPending = nullptr;
 
@@ -255,6 +257,11 @@ namespace dxvk {
     bool TryEmitInlineInvalidateBuffer(
             D3D11Buffer*                pResource,
             Rc<DxvkResourceAllocation>& bufferSlice);
+
+    bool TryEmitInlineInvalidateBufferSlice(
+            D3D11Buffer*                pResource,
+            DxvkResourceAllocation*     slab,
+            uint32_t                    subOffset);
 
     HRESULT MapBuffer(
             D3D11Buffer*                pResource,

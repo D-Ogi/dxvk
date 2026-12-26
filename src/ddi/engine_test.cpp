@@ -7601,6 +7601,368 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- Wave 4B-2B: Small Dynamic CB Linear Bump Ring (>2048 draws, multi-threaded deferred, NO_OVERWRITE, Copy/Update, MemoryReporter toggle) ----
+  {
+    const char* bumpHlsl = R"(
+      cbuffer BumpCb : register(b0) {
+        float4 c0;
+        float4 c1;
+        float4 pad[14];
+      };
+      float4 vs(uint vid : SV_VertexID) : SV_Position {
+        float2 p = float2((vid == 2u) ? 3.0f : -1.0f, (vid == 1u) ? 3.0f : -1.0f);
+        return float4(p, 0.0f, 1.0f);
+      }
+      float4 ps() : SV_Target {
+        return float4(c0.x, c0.y, c1.x, c1.y);
+      }
+    )";
+
+    DdiShader bumpVsDdi, bumpPsDdi;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> bumpVs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader>  bumpPs;
+    BC250_DXVK_SHADER_DESC bVsDesc = { }, bPsDesc = { };
+    bool bumpReady = CompileDdi(bumpHlsl, "vs", "vs_5_0", &bumpVsDdi)
+                  && CompileDdi(bumpHlsl, "ps", "ps_5_0", &bumpPsDdi);
+    if (bumpReady) {
+      bVsDesc = MakeDesc(bumpVsDdi);
+      bPsDesc = MakeDesc(bumpPsDdi);
+      bumpReady = SUCCEEDED(engine->CreateShader(&bVsDesc, IID_PPV_ARGS(&bumpVs)))
+               && SUCCEEDED(engine->CreateShader(&bPsDesc, IID_PPV_ARGS(&bumpPs)));
+    }
+
+    D3D11_TEXTURE2D_DESC rtBDesc = { };
+    rtBDesc.Width          = 32u;
+    rtBDesc.Height         = 1u;
+    rtBDesc.MipLevels      = 1u;
+    rtBDesc.ArraySize      = 1u;
+    rtBDesc.Format         = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtBDesc.SampleDesc     = { 1u, 0u };
+    rtBDesc.Usage          = D3D11_USAGE_DEFAULT;
+    rtBDesc.BindFlags      = D3D11_BIND_RENDER_TARGET;
+
+    D3D11_TEXTURE2D_DESC stgBDesc = rtBDesc;
+    stgBDesc.Usage          = D3D11_USAGE_STAGING;
+    stgBDesc.BindFlags      = 0u;
+    stgBDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    D3D11_BUFFER_DESC ibDesc = { };
+    ibDesc.ByteWidth = sizeof(uint16_t) * 3u;
+    ibDesc.Usage     = D3D11_USAGE_IMMUTABLE;
+    ibDesc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    uint16_t ibInitData[3] = { 0u, 1u, 2u };
+    D3D11_SUBRESOURCE_DATA ibInit = { ibInitData, 0u, 0u };
+
+    D3D11_BUFFER_DESC cbBDesc = { };
+    cbBDesc.ByteWidth      = 256u;
+    cbBDesc.Usage          = D3D11_USAGE_DYNAMIC;
+    cbBDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+    cbBDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>        rtB, stgB;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtvB;
+    Microsoft::WRL::ComPtr<ID3D11Buffer>           ibB, cbB;
+    if (bumpReady) {
+      bumpReady = SUCCEEDED(d3d->CreateTexture2D(&rtBDesc, nullptr, &rtB))
+               && SUCCEEDED(d3d->CreateRenderTargetView(rtB.Get(), nullptr, &rtvB))
+               && SUCCEEDED(d3d->CreateTexture2D(&stgBDesc, nullptr, &stgB))
+               && SUCCEEDED(d3d->CreateBuffer(&ibDesc, &ibInit, &ibB))
+               && SUCCEEDED(d3d->CreateBuffer(&cbBDesc, nullptr, &cbB));
+    }
+
+    auto readBumpPixels = [&] (uint32_t outPx[32]) -> bool {
+      ctx->CopyResource(stgB.Get(), rtB.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped = { };
+      if (FAILED(ctx->Map(stgB.Get(), 0u, D3D11_MAP_READ, 0u, &mapped)))
+        return false;
+      std::memcpy(outPx, mapped.pData, sizeof(uint32_t) * 32u);
+      ctx->Unmap(stgB.Get(), 0u);
+      return true;
+    };
+
+    auto nearByte = [] (uint32_t px, uint32_t shift, uint32_t expect) -> bool {
+      int got = int((px >> shift) & 0xFFu);
+      return std::abs(got - int(expect)) <= 2;
+    };
+
+    Check(bumpReady, "Wave 4B-2B: create bump-ring test shaders and targets");
+    if (bumpReady) {
+      // (a) >2048 Map(WRITE_DISCARD) + DrawIndexed crossing multiple 512 KiB slab boundaries.
+      const float clear0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+      ID3D11RenderTargetView* rtvsB[] = { rtvB.Get() };
+      ID3D11Buffer* cbRawB = cbB.Get();
+      ctx->ClearRenderTargetView(rtvB.Get(), clear0);
+      ctx->OMSetRenderTargets(1u, rtvsB, nullptr);
+      ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+      ctx->OMSetDepthStencilState(nullptr, 0u);
+      ctx->RSSetState(nullptr);
+      ctx->IASetInputLayout(nullptr);
+      ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      ctx->IASetIndexBuffer(ibB.Get(), DXGI_FORMAT_R16_UINT, 0u);
+      ctx->VSSetShader(bumpVs.Get(), nullptr, 0u);
+      ctx->PSSetShader(bumpPs.Get(), nullptr, 0u);
+      ctx->PSSetConstantBuffers(0u, 1u, &cbRawB);
+
+      bool multiSlabMapOk = true;
+      constexpr UINT TotalDraws = 2500u;
+      for (UINT i = 0u; i < TotalDraws; i++) {
+        D3D11_MAPPED_SUBRESOURCE m = { };
+        if (FAILED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m))) {
+          multiSlabMapOk = false;
+          break;
+        }
+        float* f = static_cast<float*>(m.pData);
+        std::memset(f, 0, 256u);
+        UINT pxSlot = 0u;
+        if (i == 0u)         { pxSlot = 0u; f[0] = 0.2f; f[1] = 0.4f; f[4] = 0.6f; f[5] = 0.8f; }
+        else if (i == 1024u) { pxSlot = 1u; f[0] = 0.8f; f[1] = 0.2f; f[4] = 0.4f; f[5] = 0.6f; }
+        else if (i == 2048u) { pxSlot = 2u; f[0] = 0.6f; f[1] = 0.8f; f[4] = 0.2f; f[5] = 0.4f; }
+        else if (i == 2499u) { pxSlot = 3u; f[0] = 0.4f; f[1] = 0.6f; f[4] = 0.8f; f[5] = 0.2f; }
+        else                 { pxSlot = 31u; f[0] = 1.0f; f[1] = 1.0f; f[4] = 1.0f; f[5] = 1.0f; }
+        ctx->Unmap(cbB.Get(), 0u);
+
+        D3D11_VIEWPORT vp = { float(pxSlot), 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+        ctx->RSSetViewports(1u, &vp);
+        ctx->DrawIndexed(3u, 0u, 0);
+      }
+
+      uint32_t px[32] = { };
+      bool multiSlabPxOk = multiSlabMapOk && readBumpPixels(px)
+        && nearByte(px[0], 0u, 51u)  && nearByte(px[0], 8u, 102u) && nearByte(px[0], 16u, 153u) && nearByte(px[0], 24u, 204u)
+        && nearByte(px[1], 0u, 204u) && nearByte(px[1], 8u, 51u)  && nearByte(px[1], 16u, 102u) && nearByte(px[1], 24u, 153u)
+        && nearByte(px[2], 0u, 153u) && nearByte(px[2], 8u, 204u) && nearByte(px[2], 16u, 51u)  && nearByte(px[2], 24u, 102u)
+        && nearByte(px[3], 0u, 102u) && nearByte(px[3], 8u, 153u) && nearByte(px[3], 16u, 204u) && nearByte(px[3], 24u, 51u);
+      Check(multiSlabPxOk, "Wave 4B-2B: 2500 Map(DISCARD)+DrawIndexed across multiple 512 KiB slabs match GPU pixels");
+
+      // (b) Map(WRITE_NO_OVERWRITE) after Map(WRITE_DISCARD) on bump-ring CB.
+      bool noOverwriteOk = false;
+      {
+        D3D11_MAPPED_SUBRESOURCE m1 = { }, m2 = { };
+        if (SUCCEEDED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m1))) {
+          float* f1 = static_cast<float*>(m1.pData);
+          std::memset(f1, 0, 256u);
+          f1[0] = 0.25f; f1[1] = 0.75f;
+          ctx->Unmap(cbB.Get(), 0u);
+          if (SUCCEEDED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_NO_OVERWRITE, 0u, &m2))) {
+            float* f2 = static_cast<float*>(m2.pData);
+            f2[4] = 0.50f; f2[5] = 1.00f;
+            ctx->Unmap(cbB.Get(), 0u);
+
+            D3D11_VIEWPORT vp = { 4.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+            ctx->RSSetViewports(1u, &vp);
+            ctx->DrawIndexed(3u, 0u, 0);
+
+            if (readBumpPixels(px)) {
+              noOverwriteOk = (m1.pData == m2.pData)
+                && nearByte(px[4], 0u, 64u) && nearByte(px[4], 8u, 191u)
+                && nearByte(px[4], 16u, 128u) && nearByte(px[4], 24u, 255u);
+            }
+          }
+        }
+      }
+      Check(noOverwriteOk, "Wave 4B-2B: Map(WRITE_NO_OVERWRITE) after Map(DISCARD) on bump-ring CB");
+
+      // (c) CopyResource from bump-ring CB to staging buffer + UpdateSubresource onto default CB.
+      bool copyUpdateOk = false;
+      {
+        D3D11_BUFFER_DESC stgCbDesc = { 256u, D3D11_USAGE_STAGING, 0u, D3D11_CPU_ACCESS_READ, 0u, 0u };
+        D3D11_BUFFER_DESC defCbDesc = { 256u, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0u, 0u, 0u };
+        Microsoft::WRL::ComPtr<ID3D11Buffer> stgCb, defCb;
+        if (SUCCEEDED(d3d->CreateBuffer(&stgCbDesc, nullptr, &stgCb))
+         && SUCCEEDED(d3d->CreateBuffer(&defCbDesc, nullptr, &defCb))) {
+          D3D11_MAPPED_SUBRESOURCE m = { };
+          if (SUCCEEDED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m))) {
+            uint32_t expected[64];
+            for (uint32_t k = 0u; k < 64u; k++) expected[k] = 0x4B2B0000u | k;
+            std::memcpy(m.pData, expected, sizeof(expected));
+            ctx->Unmap(cbB.Get(), 0u);
+
+            ctx->CopyResource(stgCb.Get(), cbB.Get());
+            D3D11_MAPPED_SUBRESOURCE rm = { };
+            bool copyMatches = false;
+            if (SUCCEEDED(ctx->Map(stgCb.Get(), 0u, D3D11_MAP_READ, 0u, &rm))) {
+              copyMatches = std::memcmp(rm.pData, expected, sizeof(expected)) == 0;
+              ctx->Unmap(stgCb.Get(), 0u);
+            }
+
+            // UpdateSubresource on default CB + CopyResource back to staging
+            uint32_t upd[64];
+            for (uint32_t k = 0u; k < 64u; k++) upd[k] = 0x55AA0000u | (63u - k);
+            ctx->UpdateSubresource(defCb.Get(), 0u, nullptr, upd, 0u, 0u);
+            ctx->CopyResource(stgCb.Get(), defCb.Get());
+            bool updMatches = false;
+            if (SUCCEEDED(ctx->Map(stgCb.Get(), 0u, D3D11_MAP_READ, 0u, &rm))) {
+              updMatches = std::memcmp(rm.pData, upd, sizeof(upd)) == 0;
+              ctx->Unmap(stgCb.Get(), 0u);
+            }
+            copyUpdateOk = copyMatches && updMatches;
+          }
+        }
+      }
+      Check(copyUpdateOk, "Wave 4B-2B: CopyResource from bump-ring CB + UpdateSubresource parity");
+
+      // (d) Multi-threaded D3D11DeferredContext Map(WRITE_DISCARD) + FinishCommandList + ExecuteCommandList.
+      bool deferredOk = false;
+      {
+        constexpr UINT NumThreads = 4u;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> defCtx[NumThreads];
+        Microsoft::WRL::ComPtr<ID3D11Buffer>        defCb[NumThreads];
+        Microsoft::WRL::ComPtr<ID3D11CommandList>   cmdLists[NumThreads];
+        bool created = true;
+        for (UINT t = 0u; t < NumThreads; t++) {
+          if (FAILED(d3d->CreateDeferredContext(0u, &defCtx[t]))
+           || FAILED(d3d->CreateBuffer(&cbBDesc, nullptr, &defCb[t])))
+            created = false;
+        }
+
+        if (created) {
+          std::atomic<bool> threadFail{ false };
+          std::vector<std::thread> workers;
+          for (UINT t = 0u; t < NumThreads; t++) {
+            workers.emplace_back([&, t] {
+              t_secondCaller = true;
+              ID3D11DeviceContext* dc = defCtx[t].Get();
+              ID3D11RenderTargetView* drtv[] = { rtvB.Get() };
+              ID3D11Buffer* dcb = defCb[t].Get();
+              dc->OMSetRenderTargets(1u, drtv, nullptr);
+              dc->IASetInputLayout(nullptr);
+              dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+              dc->IASetIndexBuffer(ibB.Get(), DXGI_FORMAT_R16_UINT, 0u);
+              dc->VSSetShader(bumpVs.Get(), nullptr, 0u);
+              dc->PSSetShader(bumpPs.Get(), nullptr, 0u);
+              dc->PSSetConstantBuffers(0u, 1u, &dcb);
+              D3D11_VIEWPORT vp = { float(10u + t), 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+              dc->RSSetViewports(1u, &vp);
+
+              for (UINT i = 0u; i < 600u; i++) {
+                D3D11_MAPPED_SUBRESOURCE dm = { };
+                if (FAILED(dc->Map(dcb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &dm))) {
+                  threadFail.store(true);
+                  return;
+                }
+                float* f = static_cast<float*>(dm.pData);
+                std::memset(f, 0, 256u);
+                if (i == 599u) {
+                  f[0] = float(t + 1u) * 0.2f;
+                  f[1] = 1.0f - float(t + 1u) * 0.2f;
+                  f[4] = 0.5f;
+                  f[5] = 0.75f;
+                }
+                dc->Unmap(dcb, 0u);
+                dc->DrawIndexed(3u, 0u, 0);
+              }
+
+              if (FAILED(dc->FinishCommandList(FALSE, &cmdLists[t])))
+                threadFail.store(true);
+            });
+          }
+          for (auto& w : workers) w.join();
+
+          if (!threadFail.load()) {
+            for (UINT t = 0u; t < NumThreads; t++)
+              ctx->ExecuteCommandList(cmdLists[t].Get(), FALSE);
+
+            if (readBumpPixels(px)) {
+              deferredOk = true;
+              for (UINT t = 0u; t < NumThreads; t++) {
+                uint32_t expR = uint32_t(float(t + 1u) * 0.2f * 255.0f + 0.5f);
+                uint32_t expG = uint32_t((1.0f - float(t + 1u) * 0.2f) * 255.0f + 0.5f);
+                if (!nearByte(px[10u + t], 0u, expR) || !nearByte(px[10u + t], 8u, expG)
+                 || !nearByte(px[10u + t], 16u, 128u) || !nearByte(px[10u + t], 24u, 191u))
+                  deferredOk = false;
+              }
+            }
+          }
+        }
+      }
+      Check(deferredOk, "Wave 4B-2B: 4-thread D3D11DeferredContext Map(DISCARD)+Finish+Execute matches GPU pixels");
+
+      // (e) PrepareOffer must refuse a shared bump-ring slab CB (S_FALSE) and keep its mapping live.
+      {
+        Microsoft::WRL::ComPtr<IBc250DxvkDevice5> engine5Offer;
+        if (SUCCEEDED(engine->QueryInterface(IID_PPV_ARGS(&engine5Offer)))) {
+          D3D11_MAPPED_SUBRESOURCE mBefore = { }, mAfter = { };
+          bool mappedBefore = SUCCEEDED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mBefore));
+          if (mappedBefore) ctx->Unmap(cbB.Get(), 0u);
+          ctx->Flush();
+
+          BC250_DXVK_OFFER_MEMORY offerMem[4] = { };
+          UINT offerCount = 99u;
+          HRESULT offerHr = engine5Offer->PrepareOffer(cbB.Get(), 4u, offerMem, &offerCount);
+
+          bool mappedAfter = SUCCEEDED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_NO_OVERWRITE, 0u, &mAfter));
+          if (mappedAfter) ctx->Unmap(cbB.Get(), 0u);
+
+          Check(mappedBefore && offerHr == S_FALSE && offerCount == 0u
+             && mappedAfter && mAfter.pData != nullptr && mAfter.pData == mBefore.pData
+             && d3d->GetDeviceRemovedReason() == S_OK,
+            "Wave 4B-2B: PrepareOffer refuses shared bump-ring CB (S_FALSE) and preserves mapping");
+        }
+      }
+
+      // (f) Mid-frame dynamic MemoryReporter::SetReporting(TRUE) toggle while tracked CB is on bump ring.
+      {
+        Microsoft::WRL::ComPtr<IBc250DxvkDevice6> engine6Toggle;
+        if (SUCCEEDED(engine->QueryInterface(IID_PPV_ARGS(&engine6Toggle)))) {
+          constexpr UINT64 ToggleCookie = 0x4B2B9999ull;
+          shell.TakeMemoryEvents();
+          engine6Toggle->SetMemoryReporting(FALSE);
+          HRESULT trHr = engine6Toggle->TrackResourceMemory(cbB.Get(), ToggleCookie);
+
+          D3D11_MAPPED_SUBRESOURCE m = { };
+          bool mappedBefore = SUCCEEDED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m));
+          if (mappedBefore) ctx->Unmap(cbB.Get(), 0u);
+          bool mappedBefore2 = SUCCEEDED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m));
+          if (mappedBefore2) ctx->Unmap(cbB.Get(), 0u);
+
+          bool noEventsOff = shell.TakeMemoryEvents().empty();
+          engine6Toggle->SetMemoryReporting(TRUE);
+          engine6Toggle->ReportMemory();
+          auto rundownEvs = shell.TakeMemoryEvents();
+
+          bool sawRundown = false;
+          BC250_DXVK_MEMORY_EVENT rundownMatch = { };
+          for (const auto& ev : rundownEvs) {
+            if (ev.Resource == ToggleCookie && ev.Kind == BC250_DXVK_MEMORY_EVENT_RUNDOWN) {
+              sawRundown = (ev.Size == 256u && ev.Allocation != 0u);
+              rundownMatch = ev;
+            }
+          }
+
+          // Next Map(DISCARD) must bypass bump ring and emit MAP then UNMAP matching rundownMatch.
+          bool mappedAfter = SUCCEEDED(ctx->Map(cbB.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m));
+          if (mappedAfter) ctx->Unmap(cbB.Get(), 0u);
+          ctx->Flush();
+          auto liveEvs = shell.TakeMemoryEvents();
+          bool sawMap = false, sawUnmapMatching = false;
+          for (const auto& ev : liveEvs) {
+            if (ev.Resource != ToggleCookie) continue;
+            if (ev.Kind == BC250_DXVK_MEMORY_EVENT_MAP && ev.Size == 256u && !sawUnmapMatching)
+              sawMap = true;
+            if (ev.Kind == BC250_DXVK_MEMORY_EVENT_UNMAP
+             && ev.Allocation == rundownMatch.Allocation
+             && ev.Offset == rundownMatch.Offset
+             && ev.Size == 256u)
+              sawUnmapMatching = true;
+          }
+
+          engine6Toggle->SetMemoryReporting(FALSE);
+          engine6Toggle->TrackResourceMemory(cbB.Get(), 0u);
+          shell.TakeMemoryEvents();
+
+          Check(trHr == S_OK && mappedBefore && mappedBefore2 && mappedAfter
+             && noEventsOff && sawRundown && sawMap && sawUnmapMatching
+             && d3d->GetDeviceRemovedReason() == S_OK,
+            "Wave 4B-2B: dynamic MemoryReporter toggle mid-frame produces exact RUNDOWN + MAP/UNMAP pair");
+        }
+      }
+
+      ctx->OMSetRenderTargets(0u, nullptr, nullptr);
+      ctx->PSSetConstantBuffers(0u, 0u, nullptr);
+      ctx->Flush();
+    }
+  }
+
   if (bench)
     RunBench(engine, d3d.Get(), ctx.Get(), rt.Get(), rtv.Get(), layout.Get(), vb.Get(), stride, W);
 

@@ -51,6 +51,19 @@ namespace dxvk {
 
     m_allocationCache = m_device->createAllocationCache(bufferUsage, memoryFlags);
 
+    VkMemoryPropertyFlags cbMemoryFlags =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    const uint32_t cachedDynamicOpt = pParent->GetOptions()->cachedDynamicResources;
+    if ((cachedDynamicOpt == ~0u) || (cachedDynamicOpt & D3D11_BIND_CONSTANT_BUFFER)) {
+      cbMemoryFlags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+      cbMemoryFlags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
+
+    m_cbBumpRing.init(m_device, cbMemoryFlags);
+
     // Determine maximum tess factor based on device options
     if (!IsDeferred) {
       int32_t maxTessFactor = int32_t(std::min(m_device->properties().core.properties.limits.maxTessellationGenerationLevel, 64u));

@@ -397,11 +397,89 @@ namespace {
     MemoryReporterTestAccess::detachSlot(*slot);
   }
 
+  void testSharedSlabSubOffsetAndToggle() {
+    MockShell shell;
+    const VkDeviceMemory mSlab = fakeMem(0xA000u);
+    const VkDeviceMemory mSolo = fakeMem(0xB000u);
+    shell.table[mSlab] = { 0xE000u, 16ull << 20 };
+    shell.table[mSolo] = { 0xE100u, 4ull << 20 };
+
+    BC250_DXVK_SHELL_SERVICES services = { };
+    services.Shell         = &shell;
+    services.ResolveMemory = &mockResolve;
+    services.MemoryEvents  = &mockEvents;
+
+    std::atomic<uint64_t> freeState{ 1ull << 32u };
+    MemoryReporter reporter(services);
+    reporter.SetMemoryFreeState(&freeState);
+    CHECK(reporter.EnabledFlag() != nullptr);
+    CHECK(!reporter.EnabledFlag()->load(std::memory_order_relaxed));
+
+    auto* dummyAlloc = reinterpret_cast<DxvkMemoryAllocator*>(uintptr_t(0x1000u));
+    Rc<DummyPagedResource> obj = new DummyPagedResource(*dummyAlloc);
+
+    // Initial standalone allocation at attach (256 B on mSolo).
+    DxvkResourceAllocation initialAlloc(nullptr, nullptr);
+    MemoryReporterTestAccess::initAlloc(&initialAlloc, mSolo, 1024u, 256u);
+
+    auto rec = MemoryReporterTestAccess::makeRecord(&reporter, 0x4242u, true);
+    auto* slot = &rec->slots[0];
+    MemoryReporterTestAccess::attachSlot(*slot, obj.ptr(), &initialAlloc, false);
+    auto* fakeKey = reinterpret_cast<ID3D11Resource*>(uintptr_t(0x6000u));
+    MemoryReporterTestAccess::insertRecord(reporter, fakeKey, std::move(rec));
+    CHECK(shell.resolveCalls == 1u);
+
+    // Move onto a 512 KiB shared bump-ring slab and advance subOffset 64 times with reporting OFF.
+    DxvkResourceAllocation sharedSlab(nullptr, nullptr);
+    MemoryReporterTestAccess::initAlloc(&sharedSlab, mSlab, 65536u, 512ull << 10);
+
+    for (uint32_t i = 0u; i < 64u; i++)
+      slot->storageChanged(*obj, &sharedSlab, uint64_t(i) * 256u, 256u);
+
+    // Only 1 additional ResolveMemory for mSlab; zero events while reporting is off.
+    CHECK(shell.resolveCalls == 2u);
+    CHECK(shell.events.empty());
+
+    // Toggle reporting ON mid-frame and run Report(): RUNDOWN must match exact slab+subOffset+subSize.
+    reporter.SetReporting(true);
+    CHECK(reporter.EnabledFlag()->load(std::memory_order_relaxed));
+    reporter.Report();
+
+    CHECK(shell.events.size() == 1u);
+    CHECK(shell.events[0].Kind == BC250_DXVK_MEMORY_EVENT_RUNDOWN);
+    CHECK(shell.events[0].Resource == 0x4242u);
+    CHECK(shell.events[0].Allocation == 0xE000u);
+    CHECK(shell.events[0].Offset == 65536u + 63u * 256u);
+    CHECK(shell.events[0].Size == 256u);
+    CHECK(shell.events[0].AllocationSize == (16ull << 20));
+    CHECK(shell.events[0].Flags == BC250_DXVK_MEMORY_RENAMED);
+
+    // Next Map(DISCARD) bypasses bump ring and switches to standalone allocation:
+    // MAP(standalone) must precede UNMAP(sharedSlab + latestSubOffset, 256).
+    shell.events.clear();
+    DxvkResourceAllocation postToggleAlloc(nullptr, nullptr);
+    MemoryReporterTestAccess::initAlloc(&postToggleAlloc, mSolo, 2048u, 256u);
+    slot->storageChanged(*obj, &postToggleAlloc, 0u, 0u);
+
+    CHECK(shell.events.size() == 2u);
+    CHECK(shell.events[0].Kind == BC250_DXVK_MEMORY_EVENT_MAP);
+    CHECK(shell.events[0].Allocation == 0xE100u);
+    CHECK(shell.events[0].Offset == 2048u);
+    CHECK(shell.events[0].Size == 256u);
+    CHECK(shell.events[1].Kind == BC250_DXVK_MEMORY_EVENT_UNMAP);
+    CHECK(shell.events[1].Allocation == 0xE000u);
+    CHECK(shell.events[1].Offset == 65536u + 63u * 256u);
+    CHECK(shell.events[1].Size == 256u);
+
+    MemoryReporterTestAccess::clearRecords(reporter);
+  }
+
 }
 
 int main() {
   testOffsetFastPathAndMultiSlabCache();
   testKeptStorageReuseParity();
+  testSharedSlabSubOffsetAndToggle();
 
   if (g_failures) {
     std::fprintf(stderr, "ddi_memory_report_test FAILED (%d failures)\n", g_failures);

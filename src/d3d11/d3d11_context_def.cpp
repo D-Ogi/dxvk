@@ -288,6 +288,27 @@ namespace dxvk {
       return E_INVALIDARG;
     }
 
+    if (likely(pBuffer->CanUseCbBumpRing() && !m_parent->IsMemoryReportingEnabled())) {
+      D3D11SmallCbBumpSlice bump = m_cbBumpRing.alloc(pBuffer->Desc()->ByteWidth);
+
+      if (likely(bump.slab != nullptr)) {
+        pMappedResource->pData      = bump.mapPtr;
+        pMappedResource->RowPitch   = pBuffer->Desc()->ByteWidth;
+        pMappedResource->DepthPitch = pBuffer->Desc()->ByteWidth;
+
+        EmitCs([
+          cDstBuffer = pBuffer->GetBuffer(),
+          cDstSlab   = Rc<DxvkResourceAllocation>(bump.slab),
+          cDstOffset = bump.offset
+        ] (DxvkContext* ctx) {
+          ctx->invalidateBufferSlice(cDstBuffer.ptr(), cDstSlab.ptr(), cDstOffset);
+        });
+
+        AddMapEntry(pBuffer->GetCookie(), *pMappedResource);
+        return S_OK;
+      }
+    }
+
     auto bufferSlice = pBuffer->AllocSlice(&m_allocationCache);
     pMappedResource->pData        = bufferSlice->mapPtr();
     pMappedResource->RowPitch     = pBuffer->Desc()->ByteWidth;
