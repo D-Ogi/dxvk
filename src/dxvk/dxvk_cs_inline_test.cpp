@@ -218,13 +218,102 @@ namespace {
 
     check(caughtStd, "exception-m2: non-DxvkError propagated to caller");
     check(cs.lastSequenceNumber() == 6u, "exception-m2: sequence monotonically advanced to 6 after catch (...)");
-    check(chunk->empty(), "exception-m2: chunk reset cleanly after catch (...)");
+    check(!chunk, "exception-m2: detached chunk released back to pool on catch (...) rethrow");
 
+    chunk = dxvk::DxvkCsChunkRef(pool.allocChunk(dxvk::DxvkCsChunkFlag::SingleUse), &pool);
     int afterAbort = 0;
     chunk->push([&] (dxvk::DxvkContext*) { afterAbort++; });
     uint64_t seq7 = cs.dispatchChunkInPlace(chunk);
     check(afterAbort == 1 && seq7 == 7u && cs.lastSequenceNumber() == 7u,
       "exception-m2: inline thread recovers cleanly at seq 7");
+
+    // [L1] Mid-chunk exception in a SingleUse chunk: cmd #0 runs, cmd #1 throws,
+    // cmd #2 does not run and is destroyed by reset(). Each payload must be
+    // destroyed exactly once (zero double-destroy, zero leak).
+    int constructed[3] = { };
+    int destroyed[3]   = { };
+    int executed[3]    = { };
+
+    struct Probe {
+      int id;
+      int* c;
+      int* d;
+      Probe(int i, int* cp, int* dp) : id(i), c(cp), d(dp) { c[id]++; }
+      Probe(const Probe& o) : id(o.id), c(o.c), d(o.d) { c[id]++; }
+      Probe(Probe&& o) : id(o.id), c(o.c), d(o.d) { c[id]++; }
+      ~Probe() { d[id]++; }
+    };
+
+    for (int i = 0; i < 3; i++) {
+      chunk->push([p = Probe(i, constructed, destroyed), &executed, fail = (i == 1)] (dxvk::DxvkContext*) {
+        executed[p.id]++;
+        if (fail)
+          throw dxvk::DxvkError("mid-chunk throw");
+      });
+    }
+
+    cs.dispatchChunkInPlace(chunk);
+    check(executed[0] == 1 && executed[1] == 1 && executed[2] == 0,
+      "exception-l1: cmd #0 and #1 ran, cmd #2 did not run");
+    check(constructed[0] == destroyed[0] && constructed[1] == destroyed[1] && constructed[2] == destroyed[2],
+      "exception-l1: cmd #0, #1, #2 each destroyed exactly once (no double-destroy, no leak)");
+    check(chunk && chunk->empty(), "exception-l1: chunk restored and empty after mid-chunk throw");
+
+    // [L1] Non-SingleUse chunk falls back to dispatchChunk and moves chunk out.
+    dxvk::DxvkCsChunkRef multi(pool.allocChunk(dxvk::DxvkCsChunkFlags()), &pool);
+    int multiRan = 0;
+    multi->push([&] (dxvk::DxvkContext*) { multiRan++; });
+    cs.dispatchChunkInPlace(multi);
+    check(multiRan == 1 && !multi, "fallback-l1: non-SingleUse chunk ran and moved out");
+  }
+
+
+  // 4b. [H1] Ping-pong 2-chunk reuse with re-entrant push/flush has zero aliasing and strict FIFO order.
+  void testPingPongReentrantFlush() {
+    dxvk::DxvkCsThread cs(nullptr, true);
+    dxvk::DxvkCsChunkPool pool;
+    std::vector<int> order;
+
+    dxvk::DxvkCsChunkRef current(pool.allocChunk(dxvk::DxvkCsChunkFlag::SingleUse), &pool);
+    dxvk::DxvkCsChunkRef spare;
+
+    auto flushPingPong = [&] () {
+      dxvk::DxvkCsChunkRef active = std::move(current);
+      current = spare ? std::move(spare) : dxvk::DxvkCsChunkRef(pool.allocChunk(dxvk::DxvkCsChunkFlag::SingleUse), &pool);
+      cs.dispatchChunkInPlace(active);
+      if (active && !spare)
+        spare = std::move(active);
+    };
+
+    current->push([&] (dxvk::DxvkContext*) {
+      order.push_back(1);
+      // Re-entrant push into current (which is already detached from active!) and flush.
+      current->push([&] (dxvk::DxvkContext*) { order.push_back(3); });
+      flushPingPong();
+      order.push_back(2);
+    });
+
+    flushPingPong();
+
+    // Steady-state ping-pong after re-entrant flush must reuse the two chunks cleanly.
+    dxvk::DxvkCsChunk* ptrA = current.operator->();
+    dxvk::DxvkCsChunk* ptrB = spare.operator->();
+    check(ptrA != nullptr && ptrB != nullptr && ptrA != ptrB,
+      "pingpong-h1: two distinct chunks active after re-entrant flush");
+
+    current->push([&] (dxvk::DxvkContext*) { order.push_back(4); });
+    flushPingPong();
+    check(current.operator->() == ptrB && spare.operator->() == ptrA,
+      "pingpong-h1: chunks swapped cleanly without pool allocation");
+
+    current->push([&] (dxvk::DxvkContext*) { order.push_back(5); });
+    flushPingPong();
+    check(current.operator->() == ptrA && spare.operator->() == ptrB,
+      "pingpong-h1: second swap returned to original pointers");
+
+    check(current->empty() && spare->empty(), "pingpong-h1: both chunks clean and empty");
+    const std::vector<int> expected = { 1, 2, 3, 4, 5 };
+    check(order == expected, "pingpong-h1: strict FIFO order 1..5");
   }
 
 
@@ -279,6 +368,7 @@ int main() {
   testExecSingleUseDataCmd();
   testReentrantInPlaceDeferral();
   testExceptionSafetyAndMonotonicAbort();
+  testPingPongReentrantFlush();
   testConcurrentInjectMutualExclusion();
 
   if (g_failures == 0) {

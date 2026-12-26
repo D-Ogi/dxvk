@@ -218,6 +218,7 @@ namespace dxvk {
 
     DxvkCsThread            m_csThread;
     uint64_t                m_csSeqNum = 0ull;
+    DxvkCsChunkRef          m_spareChunk;
 
     const std::atomic<bool>* m_initHasPending = nullptr;
 
@@ -296,6 +297,19 @@ namespace dxvk {
     void EmitCsChunk(DxvkCsChunkRef&& chunk);
 
     void EmitCsChunkInPlace(DxvkCsChunkRef& chunk);
+
+    bool IsInlineLockedByCurrentThread() const {
+      return m_csThread.isInlineLockedByCurrentThread();
+    }
+
+    DxvkCsChunkRef TakeSpareChunk() {
+      return std::move(m_spareChunk);
+    }
+
+    void ReturnSpareChunk(DxvkCsChunkRef&& chunk) {
+      if (likely(chunk && !m_spareChunk))
+        m_spareChunk = std::move(chunk);
+    }
 
     void TrackTextureSequenceNumber(
             D3D11CommonTexture*         pResource,

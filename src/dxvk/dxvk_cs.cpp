@@ -263,7 +263,7 @@ namespace dxvk {
 
 
   uint64_t DxvkCsThread::dispatchChunkInPlace(DxvkCsChunkRef& chunk) {
-    if (!m_inline)
+    if (!m_inline || !chunk->isSingleUse())
       return dispatchChunk(std::move(chunk));
 
     InlineLock lock(*this);
@@ -280,28 +280,33 @@ namespace dxvk {
       return seq;
     }
 
+    DxvkCsChunkRef active = std::move(chunk);
     m_inlineBusy = true;
 
     try {
       if (m_context != nullptr)
         m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
 
-      chunk->executeAll(m_context.ptr());
+      active->executeAll(m_context.ptr());
       m_seqOrdered.store(seq, std::memory_order_release);
 
       if (unlikely(!m_inlineDeferred.empty()))
         drainInlineDeferred();
     } catch (const DxvkError& e) {
-      chunk->reset();
+      active->reset();
       handleInlineError(DxvkCsQueue::Ordered, seq, e);
     } catch (...) {
-      chunk->reset();
+      active->reset();
       advanceInlineCountersOnAbort(DxvkCsQueue::Ordered, seq);
       m_inlineBusy = false;
       throw;
     }
 
     m_inlineBusy = false;
+
+    if (likely(!chunk))
+      chunk = std::move(active);
+
     return seq;
   }
 

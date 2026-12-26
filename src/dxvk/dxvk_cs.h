@@ -243,6 +243,14 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether the chunk is single-use
+     * \returns \c true if the SingleUse flag is set
+     */
+    bool isSingleUse() const {
+      return m_flags.test(DxvkCsChunkFlag::SingleUse);
+    }
+
+    /**
      * \brief Tries to add a command to the chunk
      * 
      * If the given command can be added to the chunk, it
