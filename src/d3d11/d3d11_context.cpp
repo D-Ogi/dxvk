@@ -1154,6 +1154,15 @@ namespace dxvk {
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
+    if constexpr (!IsDeferred) {
+      if (likely(GetTypedContext()->CanEmitCsInline())) {
+        EmitCs([cOffset = AlignedByteOffsetForArgs] (DxvkContext* ctx) {
+          ctx->drawIndexedIndirect(cOffset, 1u, 0u, true);
+        });
+        return;
+      }
+    }
+
     // If possible, batch multiple indirect draw calls into one single multidraw call
     if (m_csDataType == D3D11CmdType::DrawIndirectIndexed) {
       auto cmdData = static_cast<D3D11CmdDrawIndirectData*>(m_csData->first());
@@ -1193,6 +1202,15 @@ namespace dxvk {
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
+    if constexpr (!IsDeferred) {
+      if (likely(GetTypedContext()->CanEmitCsInline())) {
+        EmitCs([cOffset = AlignedByteOffsetForArgs] (DxvkContext* ctx) {
+          ctx->drawIndirect(cOffset, 1u, 0u, true);
+        });
+        return;
+      }
+    }
+
     // If possible, batch multiple indirect draw calls into one single multidraw call
     if (m_csDataType == D3D11CmdType::DrawIndirect) {
       auto cmdData = static_cast<D3D11CmdDrawIndirectData*>(m_csData->first());
@@ -1229,6 +1247,23 @@ namespace dxvk {
       return;
 
     AddCost(GpuCostEstimate::Dispatch);
+
+    if constexpr (!IsDeferred) {
+      if (likely(GetTypedContext()->CanEmitCsInline())) {
+        typename ContextType::InlineBatchGuard guard(GetTypedContext());
+
+        if (unlikely(HasDirtyComputeBindings()))
+          ApplyDirtyComputeBindings();
+
+        EmitCs([=] (DxvkContext* ctx) {
+          ctx->dispatch(
+            ThreadGroupCountX,
+            ThreadGroupCountY,
+            ThreadGroupCountZ);
+        });
+        return;
+      }
+    }
 
     if (unlikely(HasDirtyComputeBindings()))
       ApplyDirtyComputeBindings();
@@ -3327,6 +3362,36 @@ namespace dxvk {
 
   template<typename ContextType>
   void D3D11CommonContext<ContextType>::ApplyDirtyGraphicsBindings() {
+    if constexpr (!IsDeferred) {
+      typename ContextType::InlineBatchGuard guard(GetTypedContext());
+
+      auto dirtyMask = m_state.lazy.shadersDirty & m_state.lazy.shadersUsed;
+      dirtyMask.clr(D3D11ShaderType::eCompute);
+
+      if (unlikely(!(dirtyMask & m_state.lazy.graphicsUavShaders).isClear())) {
+        D3D11ShaderType stage = D3D11ShaderType::ePixel;
+
+        auto& boundMask = m_state.lazy.bindingsUsed[stage];
+        auto& dirtyMask = m_state.lazy.bindingsDirty[stage];
+
+        ApplyDirtyUnorderedAccessViews(stage, boundMask, dirtyMask);
+      }
+
+      for (uint32_t stageIndex : bit::BitMask(uint32_t(dirtyMask.raw()))) {
+        D3D11ShaderType stage = D3D11ShaderType(stageIndex);
+
+        auto& boundMask = m_state.lazy.bindingsUsed[stage];
+        auto& dirtyMask = m_state.lazy.bindingsDirty[stage];
+
+        ApplyDirtySamplers(stage, boundMask, dirtyMask);
+        ApplyDirtyConstantBuffers(stage, boundMask, dirtyMask);
+        ApplyDirtyShaderResources(stage, boundMask, dirtyMask);
+
+        m_state.lazy.shadersDirty.clr(stage);
+      }
+      return;
+    }
+
     auto dirtyMask = m_state.lazy.shadersDirty & m_state.lazy.shadersUsed;
     dirtyMask.clr(D3D11ShaderType::eCompute);
 
@@ -3356,6 +3421,23 @@ namespace dxvk {
 
   template<typename ContextType>
   void D3D11CommonContext<ContextType>::ApplyDirtyComputeBindings() {
+    if constexpr (!IsDeferred) {
+      typename ContextType::InlineBatchGuard guard(GetTypedContext());
+
+      D3D11ShaderType stage = D3D11ShaderType::eCompute;
+
+      auto& boundMask = m_state.lazy.bindingsUsed[stage];
+      auto& dirtyMask = m_state.lazy.bindingsDirty[stage];
+
+      ApplyDirtySamplers(stage, boundMask, dirtyMask);
+      ApplyDirtyConstantBuffers(stage, boundMask, dirtyMask);
+      ApplyDirtyShaderResources(stage, boundMask, dirtyMask);
+      ApplyDirtyUnorderedAccessViews(stage, boundMask, dirtyMask);
+
+      m_state.lazy.shadersDirty.clr(stage);
+      return;
+    }
+
     D3D11ShaderType stage = D3D11ShaderType::eCompute;
 
     auto& boundMask = m_state.lazy.bindingsUsed[stage];
@@ -3375,6 +3457,26 @@ namespace dxvk {
     if (likely(m_state.ia.inputLayout != nullptr)) {
       uint32_t attributeCount = m_state.ia.inputLayout->GetAttributeCount();
       uint32_t bindingCount = m_state.ia.inputLayout->GetBindingCount();
+
+      if constexpr (!IsDeferred) {
+        if (likely(GetTypedContext()->CanEmitCsInline())) {
+          small_vector<DxvkVertexInput, 32> inputs;
+          inputs.reserve(attributeCount + bindingCount);
+
+          for (uint32_t i = 0; i < attributeCount + bindingCount; i++)
+            inputs.push_back(m_state.ia.inputLayout->GetInput(i));
+
+          EmitCs([
+            cAttributeCount = attributeCount,
+            cBindingCount   = bindingCount,
+            cInputs         = std::move(inputs)
+          ] (DxvkContext* ctx) {
+            ctx->setInputLayout(cAttributeCount, &cInputs[0],
+              cBindingCount, &cInputs[cAttributeCount]);
+          });
+          return;
+        }
+      }
 
       EmitCsCmd<DxvkVertexInput>(D3D11CmdType::None, attributeCount + bindingCount, [
         cAttributeCount   = attributeCount,
@@ -3548,22 +3650,13 @@ namespace dxvk {
     uint32_t viewportCount = m_state.rs.numViewports;
 
     if (likely(viewportCount)) {
-      EmitCsCmd<DxvkViewport>(D3D11CmdType::None, viewportCount,
-        [] (DxvkContext* ctx, const DxvkViewport* viewports, size_t count) {
-          ctx->setViewports(count, viewports);
-        });
-
       // Vulkan does not provide an easy way to disable the scissor test,
       // Set scissor rects that are at least as large as the framebuffer.
       bool enableScissorTest = m_state.rs.state && m_state.rs.state->Desc().ScissorEnable;
 
-      // D3D11's coordinate system has its origin in the bottom left,
-      // but the viewport coordinates are aligned to the top-left
-      // corner so we can get away with flipping the viewport.
-      for (uint32_t i = 0; i < viewportCount; i++) {
+      auto fillViewport = [&] (uint32_t i, DxvkViewport* dst) {
         const auto& vp = m_state.rs.viewports[i];
 
-        auto* dst = new (m_csData->at(i)) DxvkViewport();
         dst->viewport.x = vp.TopLeftX;
         dst->viewport.y = vp.Height + vp.TopLeftY;
         dst->viewport.width = vp.Width;
@@ -3584,6 +3677,34 @@ namespace dxvk {
             uint32_t(std::max(sr.left, sr.right) - sr.left),
             uint32_t(std::max(sr.top, sr.bottom) - sr.top) };
         }
+      };
+
+      if constexpr (!IsDeferred) {
+        if (likely(GetTypedContext()->CanEmitCsInline())) {
+          small_vector<DxvkViewport, 4> viewports;
+          viewports.resize(viewportCount);
+
+          for (uint32_t i = 0; i < viewportCount; i++)
+            fillViewport(i, &viewports[i]);
+
+          EmitCs([cViewports = std::move(viewports)] (DxvkContext* ctx) {
+            ctx->setViewports(cViewports.size(), cViewports.data());
+          });
+          return;
+        }
+      }
+
+      EmitCsCmd<DxvkViewport>(D3D11CmdType::None, viewportCount,
+        [] (DxvkContext* ctx, const DxvkViewport* viewports, size_t count) {
+          ctx->setViewports(count, viewports);
+        });
+
+      // D3D11's coordinate system has its origin in the bottom left,
+      // but the viewport coordinates are aligned to the top-left
+      // corner so we can get away with flipping the viewport.
+      for (uint32_t i = 0; i < viewportCount; i++) {
+        auto* dst = new (m_csData->at(i)) DxvkViewport();
+        fillViewport(i, dst);
       }
     } else {
       // The backend can't handle a viewport count of zero,
@@ -3599,6 +3720,20 @@ namespace dxvk {
   template<typename ContextType>
   void D3D11CommonContext<ContextType>::BatchDraw(
     const VkDrawIndirectCommand&            draw) {
+    if constexpr (!IsDeferred) {
+      if (likely(GetTypedContext()->CanEmitCsInline())) {
+        typename ContextType::InlineBatchGuard guard(GetTypedContext());
+
+        if (unlikely(HasDirtyGraphicsBindings()))
+          ApplyDirtyGraphicsBindings();
+
+        EmitCs([draw] (DxvkContext* ctx) {
+          ctx->draw(1u, &draw);
+        });
+        return;
+      }
+    }
+
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
@@ -3624,6 +3759,20 @@ namespace dxvk {
   template<typename ContextType>
   void D3D11CommonContext<ContextType>::BatchDrawIndexed(
     const VkDrawIndexedIndirectCommand&     draw) {
+    if constexpr (!IsDeferred) {
+      if (likely(GetTypedContext()->CanEmitCsInline())) {
+        typename ContextType::InlineBatchGuard guard(GetTypedContext());
+
+        if (unlikely(HasDirtyGraphicsBindings()))
+          ApplyDirtyGraphicsBindings();
+
+        EmitCs([draw] (DxvkContext* ctx) {
+          ctx->drawIndexed(1u, &draw);
+        });
+        return;
+      }
+    }
+
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
@@ -4133,6 +4282,48 @@ namespace dxvk {
       plane = &imageFormatInfo->planes[vk::getPlaneIndex(View->info().aspects)];
 
     // Clear all non-empty rectangles
+    if constexpr (!IsDeferred) {
+      if (likely(GetTypedContext()->CanEmitCsInline())) {
+        small_vector<VkRect2D, 4> rects;
+
+        if (NumRects) {
+          rects.reserve(NumRects);
+
+          for (uint32_t i = 0; i < NumRects; i++) {
+            D3D11_RECT subsampledRect = pRects[i];
+
+            if (plane) {
+              subsampledRect.left   /= plane->blockSize.width;
+              subsampledRect.top    /= plane->blockSize.height;
+              subsampledRect.right  /= plane->blockSize.width;
+              subsampledRect.bottom /= plane->blockSize.height;
+            }
+
+            rects.push_back(ConvertRect(subsampledRect, extent2D));
+          }
+        } else {
+          rects.push_back(VkRect2D { VkOffset2D { 0, 0 }, extent2D });
+        }
+
+        EmitCs([
+          cView       = std::move(View),
+          cClearValue = clearValue,
+          cRects      = std::move(rects)
+        ] (DxvkContext* ctx) {
+          VkImageAspectFlags clearAspect = cView->formatInfo()->aspectMask & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT);
+
+          for (const auto& rect : cRects) {
+            VkOffset3D offset = { rect.offset.x, rect.offset.y, 0 };
+            VkExtent3D extent = { rect.extent.width, rect.extent.height, 1u };
+
+            if (extent.width && extent.height)
+              ctx->clearImageView(cView, offset, extent, clearAspect, cClearValue);
+          }
+        });
+        return;
+      }
+    }
+
     EmitCsCmd<VkRect2D>(D3D11CmdType::None, std::max(NumRects, 1u), [
       cView       = std::move(View),
       cClearValue = clearValue
@@ -4182,6 +4373,36 @@ namespace dxvk {
     // Just pass the rectangles through, even though we only need one dimension
     VkExtent2D extent2D = { uint32_t(View->info().size / formatInfo->elementSize), 1u };
 
+    if constexpr (!IsDeferred) {
+      if (likely(GetTypedContext()->CanEmitCsInline())) {
+        small_vector<VkRect2D, 4> rects;
+
+        if (NumRects) {
+          rects.reserve(NumRects);
+
+          for (uint32_t i = 0; i < NumRects; i++)
+            rects.push_back(ConvertRect(pRects[i], extent2D));
+        } else {
+          rects.push_back(VkRect2D { VkOffset2D { 0, 0 }, extent2D });
+        }
+
+        EmitCs([
+          cView       = std::move(View),
+          cClearValue = clearValue,
+          cRects      = std::move(rects)
+        ] (DxvkContext* ctx) {
+          for (const auto& rect : cRects) {
+            if (rect.extent.width) {
+              ctx->clearBufferView(cView,
+                rect.offset.x, rect.extent.width,
+                cClearValue.color);
+            }
+          }
+        });
+        return;
+      }
+    }
+
     EmitCsCmd<VkRect2D>(D3D11CmdType::None, std::max(NumRects, 1u), [
       cView       = std::move(View),
       cClearValue = clearValue
@@ -4221,6 +4442,36 @@ namespace dxvk {
     // Rectangles on buffers are (left, 0, right, 1), with left
     // and right selecting the range of elements to clear
     VkExtent2D extent2D = { attachment.view->mipLevelExtent(0u).width, 1u };
+
+    if constexpr (!IsDeferred) {
+      if (likely(GetTypedContext()->CanEmitCsInline())) {
+        small_vector<VkRect2D, 4> rects;
+
+        if (NumRects) {
+          rects.reserve(NumRects);
+
+          for (uint32_t i = 0; i < NumRects; i++)
+            rects.push_back(ConvertRect(pRects[i], extent2D));
+        } else {
+          rects.push_back(VkRect2D { VkOffset2D { 0, 0 }, extent2D });
+        }
+
+        EmitCs([
+          cAttachment = std::move(attachment),
+          cClearValue = clearValue,
+          cRects      = std::move(rects)
+        ] (DxvkContext* ctx) {
+          for (const auto& rect : cRects) {
+            if (rect.extent.width) {
+              ctx->clearBufferAttachment(cAttachment,
+                rect.offset.x, rect.extent.width,
+                cClearValue);
+            }
+          }
+        });
+        return;
+      }
+    }
 
     EmitCsCmd<VkRect2D>(D3D11CmdType::None, std::max(NumRects, 1u), [
       cAttachment = std::move(attachment),
@@ -5700,6 +5951,25 @@ namespace dxvk {
     DxvkBufferSlice bufferSlice = pDstBuffer->GetBufferSlice(Offset, Length);
 
     if (Length <= MaxDirectUpdateSize && !((Offset | Length) & 0x3)) {
+      if constexpr (!IsDeferred) {
+        if (likely(GetTypedContext()->CanEmitCsInline())) {
+          std::array<uint32_t, MaxDirectUpdateSize / sizeof(uint32_t)> inlineData;
+          std::memcpy(inlineData.data(), pSrcData, Length);
+
+          EmitCs([
+            cBufferSlice = std::move(bufferSlice),
+            cData        = inlineData
+          ] (DxvkContext* ctx) {
+            ctx->updateBuffer(
+              cBufferSlice.buffer(),
+              cBufferSlice.offset(),
+              cBufferSlice.length(),
+              cData.data());
+          });
+          return;
+        }
+      }
+
       // The backend has special code paths for small buffer updates,
       // however both offset and size must be aligned to four bytes.
       // Write the data directly to the CS chunk.

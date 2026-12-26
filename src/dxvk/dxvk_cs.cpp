@@ -137,6 +137,16 @@ namespace dxvk {
   }
 
 
+  DxvkCsThread::DxvkCsThread(
+    const Rc<DxvkContext>&  context,
+          bool              inlineExecution)
+  : m_device(nullptr), m_context(context),
+    m_inline(inlineExecution) {
+    if (!m_inline)
+      m_thread = dxvk::thread([this] { threadFunc(); });
+  }
+
+
   DxvkCsThread::~DxvkCsThread() {
     { std::unique_lock<dxvk::mutex> lock(m_mutex);
       m_stopped.store(true);
@@ -149,11 +159,57 @@ namespace dxvk {
   }
 
 
+  void DxvkCsThread::drainInlineDeferred() {
+    // Deferred chunks may add more deferred chunks, so index
+    // the vector instead of iterating over it.
+    for (size_t i = 0u; i < m_inlineDeferred.size(); i++) {
+      DxvkCsQueue entryQueue = m_inlineDeferred[i].first;
+      DxvkCsQueuedChunk entry = std::move(m_inlineDeferred[i].second);
+
+      if (m_context != nullptr)
+        m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
+
+      entry.chunk->executeAll(m_context.ptr());
+
+      if (entry.seq)
+        getCounter(entryQueue).store(entry.seq);
+    }
+
+    m_inlineDeferred.clear();
+  }
+
+
+  void DxvkCsThread::handleInlineError(
+          DxvkCsQueue       queue,
+          uint64_t          seq,
+    const DxvkError&        error) {
+    Logger::err("Exception executing CS chunk inline!");
+    Logger::err(error.message());
+
+    // Neither this chunk nor any chunk deferred behind it will execute,
+    // but their sequence numbers were handed out already. Advance the
+    // counters so that nothing waits for a chunk that is gone. The
+    // entries keep their order, so the counters do not go backwards.
+    if (seq)
+      getCounter(queue).store(seq);
+
+    for (const auto& entry : m_inlineDeferred) {
+      if (entry.second.seq)
+        getCounter(entry.first).store(entry.second.seq);
+    }
+
+    m_inlineDeferred.clear();
+
+    if (m_device != nullptr)
+      m_device->setDeferredError(DxvkDeferredError::Failed);
+  }
+
+
   uint64_t DxvkCsThread::executeInline(
           DxvkCsQueue       queue,
           DxvkCsChunkRef&&  chunk,
           bool              sequenced) {
-    std::lock_guard<dxvk::recursive_mutex> lock(m_inlineMutex);
+    InlineLock lock(*this);
 
     uint64_t seq = sequenced ? ++getQueue(queue).seqDispatch : 0u;
 
@@ -170,7 +226,9 @@ namespace dxvk {
     m_inlineBusy = true;
 
     try {
-      m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
+      if (m_context != nullptr)
+        m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
+
       chunk->executeAll(m_context.ptr());
 
       if (seq)
@@ -178,42 +236,13 @@ namespace dxvk {
 
       chunk = DxvkCsChunkRef();
 
-      // Deferred chunks may add more deferred chunks, so index
-      // the vector instead of iterating over it.
-      for (size_t i = 0u; i < m_inlineDeferred.size(); i++) {
-        DxvkCsQueue entryQueue = m_inlineDeferred[i].first;
-        DxvkCsQueuedChunk entry = std::move(m_inlineDeferred[i].second);
-
-        m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
-        entry.chunk->executeAll(m_context.ptr());
-
-        if (entry.seq)
-          getCounter(entryQueue).store(entry.seq);
-      }
-
-      m_inlineDeferred.clear();
+      if (unlikely(!m_inlineDeferred.empty()))
+        drainInlineDeferred();
     } catch (const DxvkError& e) {
-      Logger::err("Exception executing CS chunk inline!");
-      Logger::err(e.message());
-
-      // Neither this chunk nor any chunk deferred behind it will execute,
-      // but their sequence numbers were handed out already. Advance the
-      // counters so that nothing waits for a chunk that is gone. The
-      // entries keep their order, so the counters do not go backwards.
-      if (seq)
-        getCounter(queue).store(seq);
-
-      for (const auto& entry : m_inlineDeferred) {
-        if (entry.second.seq)
-          getCounter(entry.first).store(entry.second.seq);
-      }
-
       // Release the chunk as the path without an exception does, so that
       // the caller does not hold on to the resources it references.
       chunk = DxvkCsChunkRef();
-
-      m_inlineDeferred.clear();
-      m_device->setDeferredError(DxvkDeferredError::Failed);
+      handleInlineError(queue, seq, e);
     } catch (...) {
       // An exception that this function does not handle must not leave the
       // thread marked as busy: every later chunk would be deferred behind a

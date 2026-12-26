@@ -124,6 +124,18 @@ dxvk_cs_test = executable('dxvk_cs_test', 'dxvk_cs_test.cpp',
 )
 test('dxvk-cs-chunk-exception', dxvk_cs_test)
 
+# Host test of direct inline execution in DxvkCsThread: FIFO ordering with chunks/injects,
+# re-entrant deferral, InlineLock batching, virtual chunk flush cadence, exception safety,
+# and mutual exclusion with concurrent injectChunk calls. Needs no Vulkan device or GPU.
+dxvk_cs_inline_test = executable('dxvk_cs_inline_test', 'dxvk_cs_inline_test.cpp',
+  dependencies        : [ dxvk_dep, dxbc_spirv_dep, vkcommon_dep, lib_gdi32, lib_dxgi,
+                          lib_advapi32, lib_shell32, lib_ole32, lib_uuid,
+                          cpp.find_library('psapi') ] + dxvk_extra_deps,
+  include_directories : [ dxvk_include_path ],
+  install : false,
+)
+test('dxvk-cs-inline-fastpath', dxvk_cs_inline_test)
+
 # Host test of DxvkBarrierBatch shared-image shader-write barrier preservation.
 # Drives DxvkBarrierBatch directly without a Vulkan device or GPU.
 dxvk_barrier_test = executable('dxvk_barrier_test', 'dxvk_barrier_test.cpp',

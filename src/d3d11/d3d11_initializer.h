@@ -46,6 +46,10 @@ namespace dxvk {
         FlushCsChunkLocked();
     }
 
+    const std::atomic<bool>* GetPendingFlag() const {
+      return &m_hasPendingCommands;
+    }
+
     void NotifyContextFlush();
 
     /**
@@ -96,6 +100,7 @@ namespace dxvk {
 
     uint32_t          m_csCommands = 0u;
     DxvkCsChunkRef    m_csChunk;
+    std::atomic<bool> m_hasPendingCommands = { false };
 
     void InitDeviceLocalBuffer(
             D3D11Buffer*                pBuffer,
@@ -164,6 +169,8 @@ namespace dxvk {
 
         m_csChunk->push(command);
       }
+
+      m_hasPendingCommands.store(true, std::memory_order_release);
     }
 
   };

@@ -1241,6 +1241,16 @@ namespace dxvk {
 
     template<bool AllowFlush = true, typename Cmd>
     void EmitCs(Cmd&& command) {
+      if constexpr (!IsDeferred) {
+        if (likely(GetTypedContext()->CanEmitCsInline())) {
+          constexpr size_t cmdSize = dxvk::align(
+            sizeof(DxvkCsTypedCmd<std::decay_t<Cmd>>), alignof(DxvkCsCmd));
+
+          if (likely(GetTypedContext()->template TryEmitCsInline<AllowFlush>(cmdSize, command)))
+            return;
+        }
+      }
+
       if (unlikely(m_csDataType != D3D11CmdType::None)) {
         m_csData = nullptr;
         m_csDataType = D3D11CmdType::None;
@@ -1254,6 +1264,11 @@ namespace dxvk {
           GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
 
         m_csChunk->push(command);
+      }
+
+      if constexpr (!IsDeferred) {
+        if (unlikely(GetTypedContext()->CanEmitCsInline()))
+          FlushCsChunk();
       }
     }
 

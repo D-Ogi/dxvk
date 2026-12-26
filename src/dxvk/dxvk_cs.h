@@ -519,7 +519,133 @@ namespace dxvk {
     DxvkCsThread(
       const Rc<DxvkDevice>&   device,
       const Rc<DxvkContext>&  context);
+
+    /**
+     * \brief Creates an inline-only command stream thread without a device
+     *
+     * Used by host unit tests that exercise inline execution and
+     * re-entrant chunk deferral without a Vulkan device.
+     * \param [in] context Context passed to commands (may be null in tests)
+     * \param [in] inlineExecution Must be \c true
+     */
+    DxvkCsThread(
+      const Rc<DxvkContext>&  context,
+            bool              inlineExecution);
     ~DxvkCsThread();
+
+    /**
+     * \brief Queries whether this CS thread runs inline on the calling thread
+     * \returns \c true if inline execution is active
+     */
+    bool isInline() const {
+      return m_inline;
+    }
+
+    /**
+     * \brief Queries whether the calling thread currently holds the inline lock
+     * \returns \c true if the calling thread owns the inline execution lock
+     */
+    bool isInlineLockedByCurrentThread() const {
+      return m_inlineOwnerTid.load(std::memory_order_relaxed) == this_thread::get_id();
+    }
+
+    /**
+     * \brief Acquires the inline execution lock on the calling thread
+     *
+     * Fast recursive lock backed by an SRW lock: nested acquisitions
+     * on the owning thread avoid kernel calls and atomic RMWs.
+     */
+    void lockInline() {
+      uint32_t tid = this_thread::get_id();
+
+      if (m_inlineOwnerTid.load(std::memory_order_relaxed) == tid) {
+        m_inlineLockDepth++;
+        return;
+      }
+
+      m_inlineMutex.lock();
+      m_inlineOwnerTid.store(tid, std::memory_order_relaxed);
+      m_inlineLockDepth = 1u;
+    }
+
+    /**
+     * \brief Releases the inline execution lock on the calling thread
+     */
+    void unlockInline() {
+      if (--m_inlineLockDepth == 0u) {
+        m_inlineOwnerTid.store(0u, std::memory_order_relaxed);
+        m_inlineMutex.unlock();
+      }
+    }
+
+    /**
+     * \brief RAII guard for the inline execution lock
+     */
+    class InlineLock {
+    public:
+      explicit InlineLock(DxvkCsThread& thread)
+      : m_thread(thread) {
+        m_thread.lockInline();
+      }
+
+      ~InlineLock() {
+        m_thread.unlockInline();
+      }
+
+      InlineLock             (const InlineLock&) = delete;
+      InlineLock& operator = (const InlineLock&) = delete;
+
+    private:
+      DxvkCsThread& m_thread;
+    };
+
+    /**
+     * \brief Executes a command directly on the inline context
+     *
+     * Avoids chunk allocation, virtual dispatch, and command-copy
+     * overhead when inline execution is active and no outer command
+     * is currently executing on this thread. If called re-entrantly
+     * from inside an executing command, returns \c false without
+     * invoking \p command so the caller can defer it as a chunk in
+     * strict FIFO order.
+     * \param [in] command Command functor taking \c DxvkContext*
+     * \param [in] advanceSeq Whether to advance the ordered sequence number
+     * \param [out] outSeq New ordered sequence number if \p advanceSeq is set
+     * \returns \c true if executed directly, \c false if busy (re-entrant)
+     */
+    template<typename Fn>
+    bool executeInlineDirect(Fn&& command, bool advanceSeq, uint64_t& outSeq) {
+      InlineLock lock(*this);
+
+      if (unlikely(m_inlineBusy))
+        return false;
+
+      uint64_t seq = advanceSeq ? ++m_queueOrdered.seqDispatch : 0u;
+      m_inlineBusy = true;
+
+      try {
+        command(m_context.ptr());
+
+        if (seq) {
+          m_seqOrdered.store(seq, std::memory_order_release);
+          outSeq = seq;
+        }
+
+        if (unlikely(!m_inlineDeferred.empty()))
+          drainInlineDeferred();
+      } catch (const DxvkError& e) {
+        handleInlineError(DxvkCsQueue::Ordered, seq, e);
+        if (seq)
+          outSeq = seq;
+      } catch (...) {
+        m_inlineDeferred.clear();
+        m_inlineBusy = false;
+        throw;
+      }
+
+      m_inlineBusy = false;
+      return true;
+    }
     
     /**
      * \brief Dispatches an entire chunk
@@ -605,15 +731,24 @@ namespace dxvk {
     // the dispatching thread. A chunk dispatched while another
     // one executes on the same thread is deferred until the
     // outer chunk completes.
-    bool                        m_inline      = false;
-    dxvk::recursive_mutex       m_inlineMutex;
-    bool                        m_inlineBusy  = false;
+    bool                        m_inline          = false;
+    dxvk::mutex                 m_inlineMutex;
+    std::atomic<uint32_t>       m_inlineOwnerTid  = { 0u };
+    uint32_t                    m_inlineLockDepth = 0u;
+    bool                        m_inlineBusy      = false;
     std::vector<std::pair<DxvkCsQueue, DxvkCsQueuedChunk>> m_inlineDeferred;
 
     uint64_t executeInline(
             DxvkCsQueue       queue,
             DxvkCsChunkRef&&  chunk,
             bool              sequenced);
+
+    void drainInlineDeferred();
+
+    void handleInlineError(
+            DxvkCsQueue       queue,
+            uint64_t          seq,
+      const DxvkError&        error);
 
     auto& getQueue(DxvkCsQueue which) {
       return which == DxvkCsQueue::Ordered

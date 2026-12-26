@@ -424,6 +424,10 @@ namespace dxvk {
       m_initializer->FlushCsChunk();
     }
 
+    const std::atomic<bool>* GetInitPendingFlag() const {
+      return m_initializer->GetPendingFlag();
+    }
+
     void SubmitInitCommands() {
       m_initializer->Submit();
     }

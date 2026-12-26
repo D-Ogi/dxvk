@@ -219,6 +219,11 @@ namespace dxvk {
     DxvkCsThread            m_csThread;
     uint64_t                m_csSeqNum = 0ull;
 
+    bool                    m_inlineExecution = false;
+    bool                    m_inlineFlushPending = false;
+    size_t                  m_inlineCmdBytes = 0u;
+    const std::atomic<bool>* m_initHasPending = nullptr;
+
     uint32_t                m_mappedImageCount = 0u;
 
     Rc<sync::CallbackFence> m_submissionFence;
@@ -292,6 +297,85 @@ namespace dxvk {
             UINT                        MapFlags);
     
     void EmitCsChunk(DxvkCsChunkRef&& chunk);
+
+    void FlushPendingInitCommands();
+
+    bool CanEmitCsInline() const {
+      return m_inlineExecution;
+    }
+
+    class InlineBatchGuard {
+    public:
+      explicit InlineBatchGuard(D3D11ImmediateContext* ctx)
+      : m_ctx(ctx->CanEmitCsInline() ? ctx : nullptr) {
+        if (m_ctx != nullptr) {
+          m_wasLocked = m_ctx->m_csThread.isInlineLockedByCurrentThread();
+
+          if (!m_wasLocked) {
+            if (unlikely(!m_ctx->m_csChunk->empty()))
+              m_ctx->FlushCsChunk();
+
+            if (unlikely(m_ctx->m_initHasPending->load(std::memory_order_acquire)))
+              m_ctx->FlushPendingInitCommands();
+          }
+
+          m_ctx->m_csThread.lockInline();
+        }
+      }
+
+      ~InlineBatchGuard() {
+        if (m_ctx != nullptr) {
+          m_ctx->m_csThread.unlockInline();
+
+          if (!m_wasLocked && unlikely(m_ctx->m_inlineFlushPending)) {
+            m_ctx->m_inlineFlushPending = false;
+            m_ctx->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+          }
+        }
+      }
+
+      InlineBatchGuard             (const InlineBatchGuard&) = delete;
+      InlineBatchGuard& operator = (const InlineBatchGuard&) = delete;
+
+    private:
+      D3D11ImmediateContext* m_ctx;
+      bool                   m_wasLocked = false;
+    };
+
+    template<bool AllowFlush, typename Cmd>
+    bool TryEmitCsInline(size_t cmdSize, Cmd&& command) {
+      if (unlikely(!m_csChunk->empty()))
+        FlushCsChunk();
+
+      bool lockedBySelf = m_csThread.isInlineLockedByCurrentThread();
+
+      if (!lockedBySelf && unlikely(m_initHasPending->load(std::memory_order_acquire)))
+        FlushPendingInitCommands();
+
+      bool advanceSeq = (m_inlineCmdBytes == 0u);
+      uint64_t newSeq = 0u;
+
+      if (unlikely(!m_csThread.executeInlineDirect(command, advanceSeq, newSeq)))
+        return false;
+
+      if (unlikely(advanceSeq))
+        m_csSeqNum = newSeq;
+
+      m_inlineCmdBytes += cmdSize;
+
+      if (unlikely(m_inlineCmdBytes >= DxvkCsChunkSize)) {
+        m_inlineCmdBytes = 0u;
+
+        if constexpr (AllowFlush) {
+          if (unlikely(lockedBySelf))
+            m_inlineFlushPending = true;
+          else
+            ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+        }
+      }
+
+      return true;
+    }
 
     void TrackTextureSequenceNumber(
             D3D11CommonTexture*         pResource,

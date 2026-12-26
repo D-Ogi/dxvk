@@ -19,6 +19,7 @@ namespace dxvk {
     const Rc<DxvkDevice>& Device)
   : D3D11CommonContext<D3D11ImmediateContext>(pParent, Device, 0, DxvkCsChunkFlag::SingleUse),
     m_csThread(Device, Device->createContext()),
+    m_initHasPending(pParent->GetInitPendingFlag()),
     m_submissionFence(new sync::CallbackFence()),
     m_flushTracker(GetMaxFlushType(pParent, Device)),
     m_stagingBufferFence(new sync::Fence(0)),
@@ -37,7 +38,11 @@ namespace dxvk {
     // Stall here so that external submissions to the
     // CS thread can actually access the command list
     SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
-    
+
+    // Enable direct inline execution only after m_csThread is constructed,
+    // beginRecording has run, and m_csChunk is empty.
+    m_inlineExecution = m_csThread.isInline();
+
     ClearState();
   }
   
@@ -363,13 +368,27 @@ namespace dxvk {
       pMappedResource->pData      = bufferSlice->mapPtr();
       pMappedResource->RowPitch   = bufferSize;
       pMappedResource->DepthPitch = bufferSize;
-      
-      EmitCs([
-        cBuffer      = pResource->GetBuffer(),
-        cBufferSlice = std::move(bufferSlice)
-      ] (DxvkContext* ctx) mutable {
-        ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
-      });
+
+      bool executed = false;
+
+      if (likely(CanEmitCsInline())) {
+        constexpr size_t cmdSize = dxvk::align(
+          sizeof(DxvkCsCmd) + sizeof(Rc<DxvkBuffer>) + sizeof(Rc<DxvkResourceAllocation>),
+          alignof(DxvkCsCmd));
+
+        executed = TryEmitCsInline<true>(cmdSize, [&] (DxvkContext* ctx) {
+          ctx->invalidateBuffer(pResource->GetBufferRef(), std::move(bufferSlice));
+        });
+      }
+
+      if (unlikely(!executed)) {
+        EmitCs([
+          cBuffer      = pResource->GetBuffer(),
+          cBufferSlice = std::move(bufferSlice)
+        ] (DxvkContext* ctx) mutable {
+          ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
+        });
+      }
 
       // Ignore small buffers here. These are often updated per
       // draw and won't contribute much to memory waste anyway.
@@ -932,6 +951,7 @@ namespace dxvk {
 
     EndFrame();
     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+    m_device->notifyFrameEnd();
   }
 
 
@@ -1168,10 +1188,18 @@ namespace dxvk {
 
   void D3D11ImmediateContext::EmitCsChunk(DxvkCsChunkRef&& chunk) {
     // Flush init commands so that the CS thread
-    // can processe them before the first use.
-    m_parent->FlushInitCommands();
+    // can process them before the first use. Never acquire
+    // D3D11Initializer::m_mutex while already holding the inline CS lock.
+    if (!m_csThread.isInlineLockedByCurrentThread())
+      m_parent->FlushInitCommands();
 
     m_csSeqNum = m_csThread.dispatchChunk(std::move(chunk));
+    m_inlineCmdBytes = 0u;
+  }
+
+
+  void D3D11ImmediateContext::FlushPendingInitCommands() {
+    m_parent->FlushInitCommands();
   }
 
 
@@ -1371,6 +1399,8 @@ namespace dxvk {
     FlushCsChunk();
 
     // Notify flush tracker about the flush
+    m_inlineCmdBytes = 0u;
+    m_inlineFlushPending = false;
     m_flushSeqNum = m_csSeqNum;
     m_flushTracker.notifyFlush(m_flushSeqNum, submissionId);
 
