@@ -139,10 +139,6 @@ namespace dxvk {
       return m_buffer;
     }
 
-    const Rc<DxvkBuffer>& GetBufferRef() const {
-      return m_buffer;
-    }
-
     Rc<DxvkSparsePageAllocator> GetSparseAllocator() const {
       return m_sparseAllocator;
     }

@@ -53,6 +53,16 @@ namespace dxvk {
      */
     virtual void exec(DxvkContext* ctx) = 0;
 
+    /**
+     * \brief Executes and destroys a single-use command in one dispatch
+     *
+     * Combines execution and destruction of the command payload so
+     * single-use chunks make one virtual call per command instead of
+     * two, and trivially destructible payloads incur no destructor cost.
+     * \param [in] ctx The target context
+     */
+    virtual void execSingleUse(DxvkContext* ctx) = 0;
+
   private:
 
     DxvkCsCmd* m_next = nullptr;
@@ -77,8 +87,20 @@ namespace dxvk {
     DxvkCsTypedCmd             (DxvkCsTypedCmd&&) = delete;
     DxvkCsTypedCmd& operator = (DxvkCsTypedCmd&&) = delete;
     
-    void exec(DxvkContext* ctx) {
+    void exec(DxvkContext* ctx) override {
       m_command(ctx);
+    }
+
+    void execSingleUse(DxvkContext* ctx) override {
+      if constexpr (std::is_trivially_destructible_v<T>) {
+        m_command(ctx);
+      } else {
+        struct DestroyGuard {
+          T& cmd;
+          ~DestroyGuard() { cmd.~T(); }
+        } guard = { m_command };
+        m_command(ctx);
+      }
     }
     
   private:
@@ -158,9 +180,21 @@ namespace dxvk {
     DxvkCsDataCmd             (DxvkCsDataCmd&&) = delete;
     DxvkCsDataCmd& operator = (DxvkCsDataCmd&&) = delete;
 
-    void exec(DxvkContext* ctx) {
+    void exec(DxvkContext* ctx) override {
       // No const here so that the function can move objects efficiently
       m_command(ctx, reinterpret_cast<M*>(m_data.first()), m_data.count());
+    }
+
+    void execSingleUse(DxvkContext* ctx) override {
+      if constexpr (std::is_trivially_destructible_v<T> && std::is_trivially_destructible_v<M>) {
+        m_command(ctx, reinterpret_cast<M*>(m_data.first()), m_data.count());
+      } else {
+        struct DestroyGuard {
+          DxvkCsDataCmd* self;
+          ~DestroyGuard() { self->~DxvkCsDataCmd(); }
+        } guard = { this };
+        m_command(ctx, reinterpret_cast<M*>(m_data.first()), m_data.count());
+      }
     }
 
     DxvkCsDataBlock* data() {
@@ -600,52 +634,18 @@ namespace dxvk {
     };
 
     /**
-     * \brief Executes a command directly on the inline context
+     * \brief Dispatches a chunk, reusing its storage in-place when running inline
      *
-     * Avoids chunk allocation, virtual dispatch, and command-copy
-     * overhead when inline execution is active and no outer command
-     * is currently executing on this thread. If called re-entrantly
-     * from inside an executing command, returns \c false without
-     * invoking \p command so the caller can defer it as a chunk in
-     * strict FIFO order.
-     * \param [in] command Command functor taking \c DxvkContext*
-     * \param [in] advanceSeq Whether to advance the ordered sequence number
-     * \param [out] outSeq New ordered sequence number if \p advanceSeq is set
-     * \returns \c true if executed directly, \c false if busy (re-entrant)
+     * In inline execution mode, executes the chunk synchronously on the
+     * calling thread and leaves \p chunk pointing to the reset chunk so
+     * the caller can reuse it without returning it to or allocating from
+     * the chunk pool. When running on a worker thread or called
+     * re-entrantly from inside an executing chunk, moves \p chunk out
+     * (leaving it null) so the caller allocates a fresh chunk.
+     * \param [in,out] chunk Chunk to dispatch
+     * \returns Sequence number of the submission
      */
-    template<typename Fn>
-    bool executeInlineDirect(Fn&& command, bool advanceSeq, uint64_t& outSeq) {
-      InlineLock lock(*this);
-
-      if (unlikely(m_inlineBusy))
-        return false;
-
-      uint64_t seq = advanceSeq ? ++m_queueOrdered.seqDispatch : 0u;
-      m_inlineBusy = true;
-
-      try {
-        command(m_context.ptr());
-
-        if (seq) {
-          m_seqOrdered.store(seq, std::memory_order_release);
-          outSeq = seq;
-        }
-
-        if (unlikely(!m_inlineDeferred.empty()))
-          drainInlineDeferred();
-      } catch (const DxvkError& e) {
-        handleInlineError(DxvkCsQueue::Ordered, seq, e);
-        if (seq)
-          outSeq = seq;
-      } catch (...) {
-        advanceInlineCountersOnAbort(DxvkCsQueue::Ordered, seq);
-        m_inlineBusy = false;
-        throw;
-      }
-
-      m_inlineBusy = false;
-      return true;
-    }
+    uint64_t dispatchChunkInPlace(DxvkCsChunkRef& chunk);
     
     /**
      * \brief Dispatches an entire chunk

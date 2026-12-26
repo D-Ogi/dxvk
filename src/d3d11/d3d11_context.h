@@ -1241,39 +1241,18 @@ namespace dxvk {
 
     template<bool AllowFlush = true, typename Cmd>
     void EmitCs(Cmd&& command) {
-      if constexpr (!IsDeferred) {
-        if (likely(GetTypedContext()->CanEmitCsInline())) {
-          constexpr size_t cmdSize = dxvk::align(
-            sizeof(DxvkCsTypedCmd<std::decay_t<Cmd>>), alignof(DxvkCsCmd));
-
-          if (likely(GetTypedContext()->template TryEmitCsInline<AllowFlush>(cmdSize, command)))
-            return;
-        }
-      }
-
       if (unlikely(m_csDataType != D3D11CmdType::None)) {
         m_csData = nullptr;
         m_csDataType = D3D11CmdType::None;
       }
 
       if (unlikely(!m_csChunk->push(command))) {
-        GetTypedContext()->EmitCsChunk(std::move(m_csChunk));
-        m_csChunk = AllocCsChunk();
+        FlushCsChunkInternal();
 
-        if constexpr (!IsDeferred && AllowFlush) {
-          if (unlikely(GetTypedContext()->CanEmitCsInline()
-                    && GetTypedContext()->IsInlineLockedByCurrentThread()))
-            GetTypedContext()->MarkInlineFlushPending();
-          else
-            GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
-        }
+        if constexpr (!IsDeferred && AllowFlush)
+          GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
 
         m_csChunk->push(command);
-      }
-
-      if constexpr (!IsDeferred) {
-        if (unlikely(GetTypedContext()->CanEmitCsInline()))
-          FlushCsChunk();
       }
     }
 
@@ -1283,20 +1262,26 @@ namespace dxvk {
       m_csData = m_csChunk->pushCmd<M, Cmd>(command, count);
 
       if (unlikely(!m_csData)) {
-        GetTypedContext()->EmitCsChunk(std::move(m_csChunk));
-        m_csChunk = AllocCsChunk();
+        FlushCsChunkInternal();
 
-        if constexpr (!IsDeferred && AllowFlush) {
-          if (unlikely(GetTypedContext()->CanEmitCsInline()
-                    && GetTypedContext()->IsInlineLockedByCurrentThread()))
-            GetTypedContext()->MarkInlineFlushPending();
-          else
-            GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
-        }
+        if constexpr (!IsDeferred && AllowFlush)
+          GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
 
         // We must record this command after the potential
         // flush since the caller may still access the data
         m_csData = m_csChunk->pushCmd<M, Cmd>(command, count);
+      }
+    }
+
+    void FlushCsChunkInternal() {
+      if constexpr (!IsDeferred) {
+        GetTypedContext()->EmitCsChunkInPlace(m_csChunk);
+
+        if (unlikely(!m_csChunk))
+          m_csChunk = AllocCsChunk();
+      } else {
+        GetTypedContext()->EmitCsChunk(std::move(m_csChunk));
+        m_csChunk = AllocCsChunk();
       }
     }
 
@@ -1305,8 +1290,7 @@ namespace dxvk {
         m_csData = nullptr;
         m_csDataType = D3D11CmdType::None;
 
-        GetTypedContext()->EmitCsChunk(std::move(m_csChunk));
-        m_csChunk = AllocCsChunk();
+        FlushCsChunkInternal();
       }
     }
 

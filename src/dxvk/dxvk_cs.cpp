@@ -4,25 +4,6 @@
 
 namespace dxvk {
 
-  namespace {
-
-    /**
-     * \brief Scoped command destructor
-     *
-     * Destroys a command when the scope ends. A command that throws
-     * from \c exec is destroyed in the same way as one that returns,
-     * so that each command is destroyed exactly once.
-     */
-    struct DxvkCsCmdGuard {
-      DxvkCsCmd* cmd;
-
-      ~DxvkCsCmdGuard() {
-        cmd->~DxvkCsCmd();
-      }
-    };
-
-  }
-
   DxvkCsChunk::DxvkCsChunk() {
     
   }
@@ -45,20 +26,16 @@ namespace dxvk {
       while (cmd != nullptr) {
         auto next = cmd->next();
 
-        // Unlink the command before it runs, and destroy it in any case.
-        // If exec throws, the chunk keeps only the commands that have not
-        // run yet, so that a later reset destroys each of them exactly
-        // once. The command offset stays as it is for the same reason:
-        // those commands still use their storage in the chunk.
+        // Unlink the command before it runs, and destroy it in any case
+        // inside execSingleUse. If execution throws, the chunk keeps only
+        // the commands that have not run yet, so a later reset destroys
+        // each of them exactly once.
         m_head = next;
 
-        if (!next)
+        if (unlikely(!next))
           m_next = &m_head;
 
-        { DxvkCsCmdGuard guard = { cmd };
-          cmd->exec(ctx);
-        }
-
+        cmd->execSingleUse(ctx);
         cmd = next;
       }
 
@@ -276,6 +253,50 @@ namespace dxvk {
       // thread marked as busy or drop handed-out sequence numbers.
       chunk = DxvkCsChunkRef();
       advanceInlineCountersOnAbort(queue, seq);
+      m_inlineBusy = false;
+      throw;
+    }
+
+    m_inlineBusy = false;
+    return seq;
+  }
+
+
+  uint64_t DxvkCsThread::dispatchChunkInPlace(DxvkCsChunkRef& chunk) {
+    if (!m_inline)
+      return dispatchChunk(std::move(chunk));
+
+    InlineLock lock(*this);
+
+    uint64_t seq = ++m_queueOrdered.seqDispatch;
+
+    if (unlikely(m_inlineBusy)) {
+      // Dispatched from within a chunk on this thread: defer it behind the
+      // outer chunk. Moving chunk out tells the caller to allocate a new one.
+      auto& entry = m_inlineDeferred.emplace_back();
+      entry.first = DxvkCsQueue::Ordered;
+      entry.second.chunk = std::move(chunk);
+      entry.second.seq = seq;
+      return seq;
+    }
+
+    m_inlineBusy = true;
+
+    try {
+      if (m_context != nullptr)
+        m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
+
+      chunk->executeAll(m_context.ptr());
+      m_seqOrdered.store(seq, std::memory_order_release);
+
+      if (unlikely(!m_inlineDeferred.empty()))
+        drainInlineDeferred();
+    } catch (const DxvkError& e) {
+      chunk->reset();
+      handleInlineError(DxvkCsQueue::Ordered, seq, e);
+    } catch (...) {
+      chunk->reset();
+      advanceInlineCountersOnAbort(DxvkCsQueue::Ordered, seq);
       m_inlineBusy = false;
       throw;
     }
