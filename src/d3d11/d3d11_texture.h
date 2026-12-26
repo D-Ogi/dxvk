@@ -285,6 +285,23 @@ namespace dxvk {
         : Rc<DxvkBuffer>();
     }
 
+    static bool HasValidMappedSlice(const DxvkResourceAllocation* slice) {
+      return likely(slice != nullptr && slice->mapPtr() != nullptr);
+    }
+
+    static void* SelectDiscardMapPtr(
+            void*                       currentMapPtr,
+      const DxvkResourceAllocation*     storage) {
+      if (likely(storage != nullptr)) {
+        void* nextMapPtr = storage->mapPtr();
+
+        if (likely(nextMapPtr != nullptr))
+          return nextMapPtr;
+      }
+
+      return currentMapPtr;
+    }
+
     /**
      * \brief Discards mapped buffer slice for a given subresource
      *
@@ -295,7 +312,7 @@ namespace dxvk {
       if (Subresource < m_buffers.size()) {
         Rc<DxvkResourceAllocation> slice = m_buffers[Subresource].buffer->allocateStorage();
 
-        if (likely(slice != nullptr))
+        if (HasValidMappedSlice(slice.ptr()))
           m_buffers[Subresource].slice = slice;
 
         return slice;
@@ -384,10 +401,7 @@ namespace dxvk {
      */
     Rc<DxvkResourceAllocation> DiscardStorage() {
       auto storage = m_image->allocateStorage();
-
-      if (likely(storage != nullptr))
-        m_mapPtr = storage->mapPtr();
-
+      m_mapPtr = SelectDiscardMapPtr(m_mapPtr, storage.ptr());
       return storage;
     }
 

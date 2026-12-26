@@ -284,14 +284,14 @@ namespace dxvk {
     }
 
     /**
-     * \brief Allocates new buffer slice with cache
+     * \brief Fast-path buffer slice allocation from a local cache
      *
-     * Uses the given cache to service small allocations without
-     * having to block the actual allocator if possible.
+     * Never throws and never locks the global allocator. Returns \c nullptr
+     * on cache miss or when OOM fault injection is armed.
      * \param [in] cache Optional allocation cache
-     * \returns The new buffer slice
+     * \returns Cached buffer slice, or \c nullptr
      */
-    Rc<DxvkResourceAllocation> allocateStorage(DxvkLocalAllocationCache* cache) {
+    force_inline Rc<DxvkResourceAllocation> tryAllocateStorageFast(DxvkLocalAllocationCache* cache) {
       if (likely(cache && m_canUseLocalCache
               && !m_allocator->isOomInjectionEnabled()
               && cache->matchesMemoryTypes(m_cacheMemoryTypes))) {
@@ -300,6 +300,21 @@ namespace dxvk {
           return Rc<DxvkResourceAllocation>::unsafeCreate(allocation);
         }
       }
+
+      return nullptr;
+    }
+
+    /**
+     * \brief Allocates new buffer slice with cache
+     *
+     * Uses the given cache to service small allocations without
+     * having to block the actual allocator if possible.
+     * \param [in] cache Optional allocation cache
+     * \returns The new buffer slice
+     */
+    Rc<DxvkResourceAllocation> allocateStorage(DxvkLocalAllocationCache* cache) {
+      if (auto allocation = tryAllocateStorageFast(cache))
+        return allocation;
 
       return allocateStorageSlow(cache);
     }

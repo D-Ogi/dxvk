@@ -6235,8 +6235,19 @@ namespace dxvk {
       D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 1u);
 
     if (state.instanceCount) {
-      auto buffer = AllocInstanceDataBuffer(ShaderStage);
-      auto slice = buffer->allocateStorage();
+      Rc<DxvkBuffer> buffer;
+      Rc<DxvkResourceAllocation> slice;
+
+      try {
+        buffer = AllocInstanceDataBuffer(ShaderStage);
+        slice = buffer->allocateStorage();
+      } catch (const DxvkError& e) {
+        Logger::err(e.message());
+        m_device->setDeferredError(e.isOutOfMemory()
+          ? DxvkDeferredError::OutOfMemory
+          : DxvkDeferredError::Failed);
+        return;
+      }
 
       if (unlikely(!slice || !slice->mapPtr())) {
         m_device->setDeferredError(DxvkDeferredError::OutOfMemory);

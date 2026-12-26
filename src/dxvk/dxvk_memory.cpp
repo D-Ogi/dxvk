@@ -3041,6 +3041,11 @@ namespace dxvk {
     std::unique_lock lock(m_resourceMutex);
 
     for (auto a : pool.chunks[chunkIndex].allocations) {
+      // Stop before exceeding deferredRelease's reserved capacity so
+      // push_back never heap-allocates or throws std::bad_alloc under locks.
+      if (deferredRelease.size() >= deferredRelease.capacity())
+        break;
+
       // If we can't find the resource by its cookie, it has probably
       // already been destroyed. This is fine since the allocation will
       // likely get freed soon anyway.
@@ -3058,10 +3063,16 @@ namespace dxvk {
         continue;
 
       // Acquired the resource, add it to the relocation list. If the
-      // request was rejected without consuming resource, defer Rc release
-      // until after m_resourceMutex and m_mutex are unlocked so destroying
-      // the resource cannot self-deadlock in unregisterResource/freeAllocation.
-      m_relocations.addResource(std::move(resource), a, mode, false);
+      // request was rejected or threw without consuming resource, defer Rc
+      // release until after m_resourceMutex and m_mutex are unlocked so
+      // destroying the resource cannot self-deadlock.
+      try {
+        m_relocations.addResource(std::move(resource), a, mode, false);
+      } catch (...) {
+        if (resource)
+          deferredRelease.push_back(std::move(resource));
+        throw;
+      }
 
       if (resource)
         deferredRelease.push_back(std::move(resource));
@@ -3213,6 +3224,9 @@ namespace dxvk {
     std::optional<uint32_t> evictedChunk;
 
     for (auto chunkIndex : chunkIndices) {
+      if (deferredRelease.size() >= deferredRelease.capacity())
+        break;
+
       std::unique_lock lock(m_resourceMutex);
 
       bool isDedicatedAllocationList = chunkIndex >= pool.chunks.size();
@@ -3226,6 +3240,12 @@ namespace dxvk {
       VkDeviceSize memoryEvicted = 0u;
 
       for (auto a : allocationList) {
+        // Keep deferredRelease strictly within its reserved inline capacity so
+        // push_back is guaranteed no-throw while m_resourceMutex and m_mutex
+        // are held.
+        if (deferredRelease.size() >= deferredRelease.capacity())
+          break;
+
         if (!a->flags().test(DxvkAllocationFlag::CanMove)
          || a->getMemoryInfo().size > pool.maxChunkSize)
           continue;
@@ -3242,10 +3262,20 @@ namespace dxvk {
         if (!resource)
           continue;
 
-        if (resource->requestEviction()
-         && m_relocations.addResource(std::move(resource), a, DxvkAllocationMode::NoDeviceMemory, true)) {
-          memoryEvicted += a->getMemoryInfo().size;
+        bool added = false;
+
+        if (resource->requestEviction()) {
+          try {
+            added = m_relocations.addResource(std::move(resource), a, DxvkAllocationMode::NoDeviceMemory, true);
+          } catch (...) {
+            if (resource)
+              deferredRelease.push_back(std::move(resource));
+            throw;
+          }
         }
+
+        if (added)
+          memoryEvicted += a->getMemoryInfo().size;
 
         // Defer dropping any unconsumed Rc until after m_resourceMutex and
         // m_mutex are released so ~DxvkPagedResource cannot self-deadlock.

@@ -7,13 +7,16 @@
 //     destruction until after both mutexes are released when
 //     m_relocations.addResource() rejects the request without consuming resource.
 //  3. DxvkMemoryAllocator::evictResources() moves demoted resources into
-//     m_relocations when accepted (not deferredRelease).
-//  4. DxvkMemoryAllocator::requestMakeResident() keeps its reference outside
+//     m_relocations when accepted, and defers duplicate defrag rejections.
+//  4. Inline capacity bound: evictResources() and moveDefragChunk() stop once
+//     deferredRelease fills its reserved 64-entry inline buffer so push_back
+//     never heap-allocates or throws std::bad_alloc under locks.
+//  5. DxvkMemoryAllocator::requestMakeResident() keeps its reference outside
 //     m_resourceMutex.
-//  5. Multi-threaded stress test: concurrent eviction/defrag + last-ref drops
+//  6. Multi-threaded stress test: concurrent eviction/defrag + last-ref drops
 //     whose destructors lock both m_resourceMutex and m_mutex + relocation poll.
-//  6. D3D11Buffer::SelectDiscardMapPtr() null-safety and Map(WRITE_DISCARD)
-//     OOM recovery policy (synchronized in-place reuse vs E_OUTOFMEMORY).
+//  7. Real D3D11Buffer and D3D11CommonTexture discard-slice null-safety helpers
+//     (SelectDiscardMapPtr / HasValidMappedSlice).
 //
 // Runs on the host without a Vulkan device or GPU.
 
@@ -25,6 +28,7 @@
 #include <vector>
 
 #include "../d3d11/d3d11_buffer.h"
+#include "../d3d11/d3d11_texture.h"
 #include "../util/util_error.h"
 #include "dxvk_memory.h"
 #include "dxvk_sparse.h"
@@ -149,9 +153,9 @@ namespace {
   class TestPagedResource final : public DxvkPagedResource {
   public:
     TestPagedResource(
-            DxvkMemoryAllocator&  allocator,
+            DxvkMemoryAllocator&   allocator,
             std::atomic<uint32_t>* destroyCounter,
-            bool                  lockAllocatorOnDestroy)
+            bool                   lockAllocatorOnDestroy)
     : DxvkPagedResource(allocator),
       m_destroyCounter(destroyCounter),
       m_lockAllocatorOnDestroy(lockAllocatorOnDestroy) {
@@ -223,6 +227,7 @@ namespace {
 
       CHECK(deferredRelease.size() == 1u);
       CHECK(deferredRelease[0].ptr() == res.ptr());
+      CHECK(deferredRelease.is_embedded());
       CHECK(destroyed.load(std::memory_order_relaxed) == 0u);
 
       // Simulate another thread dropping the last external reference while m_mutex is held.
@@ -273,6 +278,7 @@ namespace {
 
       CHECK(deferredRelease.size() == 1u);
       CHECK(deferredRelease[0].ptr() == res.ptr());
+      CHECK(deferredRelease.is_embedded());
 
       // Simulate CS thread polling the relocation list and app dropping external ref
       // while m_mutex is still held.
@@ -313,11 +319,14 @@ namespace {
     {
       std::unique_lock lock(DxvkMemoryEvictionTestAccess::allocatorMutex(*allocator));
       // Demoted resource: requestEviction() returns true and addResource() consumes it.
-      // Note evictResources() then triggers moveDefragChunk() on the same chunk, whose
-      // defrag addResource(..., false) is rejected by the stronger eviction entry and
+      // evictResources() then runs moveDefragChunk() on the same chunk, whose defrag
+      // addResource(..., false) is rejected by the stronger eviction entry and
       // safely deferred into deferredRelease.
       DxvkMemoryEvictionTestAccess::evictResources(*allocator, type, deferredRelease);
     }
+
+    CHECK(deferredRelease.size() == 1u);
+    CHECK(deferredRelease[0].ptr() == res.ptr());
 
     auto polled = allocator->pollRelocationList(8u, VkDeviceSize(-1));
     CHECK(polled.size() == 1u);
@@ -330,6 +339,81 @@ namespace {
 
     CHECK(destroyed.load(std::memory_order_relaxed) == 1u);
     type.devicePool.chunks[0].allocations.remove(&alloc);
+  }
+
+
+  void testDeferredReleaseRespectsInlineCapacityBound() {
+    auto allocator = DxvkMemoryEvictionTestAccess::createTestAllocator();
+    constexpr VkDeviceSize ChunkSize = 8ull << 20;
+    constexpr VkDeviceSize BudgetSize = 16ull << 20;
+    auto& type = DxvkMemoryEvictionTestAccess::setupDeviceLocalType(*allocator, ChunkSize, BudgetSize);
+
+    constexpr uint32_t ResourceCount = 70u;
+    std::atomic<uint32_t> destroyed = { 0u };
+
+    std::vector<Rc<TestPagedResource>> resources;
+    std::vector<std::unique_ptr<DxvkResourceAllocation>> allocs;
+    resources.reserve(ResourceCount);
+    allocs.reserve(ResourceCount);
+
+    for (uint32_t i = 0u; i < ResourceCount; i++) {
+      Rc<TestPagedResource> res = new TestPagedResource(*allocator, &destroyed, true);
+      res->setResidency(DxvkResourceResidency::Resident);
+
+      auto alloc = std::make_unique<DxvkResourceAllocation>(allocator.get(), &type);
+      DxvkMemoryEvictionTestAccess::initChunkAllocation(
+        alloc.get(), res->cookie(), VkDeviceMemory(uintptr_t(0x1000u)),
+        VkDeviceSize(i + 1u) * 0x10000u, 0x10000u, nullptr, DxvkAllocationFlag::CanMove);
+
+      type.devicePool.chunks[0].allocations.add(alloc.get());
+      resources.push_back(std::move(res));
+      allocs.push_back(std::move(alloc));
+    }
+
+    // 1. evictResources() must stop at deferredRelease.capacity() (64) without
+    //    growing the small_vector onto the heap.
+    small_vector<Rc<DxvkPagedResource>, 64u> deferredRelease;
+    {
+      std::unique_lock lock(DxvkMemoryEvictionTestAccess::allocatorMutex(*allocator));
+      DxvkMemoryEvictionTestAccess::evictResources(*allocator, type, deferredRelease);
+
+      CHECK(deferredRelease.size() == 64u);
+      CHECK(deferredRelease.is_embedded());
+      CHECK(destroyed.load(std::memory_order_relaxed) == 0u);
+    }
+
+    deferredRelease.clear();
+    CHECK(destroyed.load(std::memory_order_relaxed) == 0u);
+
+    // 2. moveDefragChunk() with 70 stronger residency-changing entries already in
+    //    m_relocations must likewise stop at deferredRelease.capacity() (64) with
+    //    zero heap allocation.
+    for (uint32_t i = 0u; i < ResourceCount; i++) {
+      CHECK(DxvkMemoryEvictionTestAccess::addRelocation(
+        *allocator, Rc<DxvkPagedResource>(resources[i].ptr()), allocs[i].get(),
+        DxvkAllocationMode::NoDeviceMemory, true));
+    }
+
+    type.devicePool.pageAllocator.killChunk(0u);
+    type.devicePool.nextDefragChunk = 0u;
+
+    {
+      std::unique_lock lock(DxvkMemoryEvictionTestAccess::allocatorMutex(*allocator));
+      DxvkMemoryEvictionTestAccess::moveDefragChunk(*allocator, type, deferredRelease);
+
+      CHECK(deferredRelease.size() == 64u);
+      CHECK(deferredRelease.is_embedded());
+    }
+
+    deferredRelease.clear();
+    DxvkMemoryEvictionTestAccess::clearRelocations(*allocator);
+    resources.clear();
+
+    CHECK(destroyed.load(std::memory_order_relaxed) == ResourceCount);
+    CHECK(DxvkMemoryEvictionTestAccess::resourceMapSize(*allocator) == 0u);
+
+    for (auto& a : allocs)
+      type.devicePool.chunks[0].allocations.remove(a.get());
   }
 
 
@@ -429,7 +513,7 @@ namespace {
   }
 
 
-  void testDiscardSliceNullSafetyAndMapOomRecovery() {
+  void testBufferAndTextureDiscardNullSafety() {
     auto allocator = DxvkMemoryEvictionTestAccess::createTestAllocator();
 
     alignas(16) uint8_t existingBacking[64] = { };
@@ -443,147 +527,25 @@ namespace {
     DxvkMemoryEvictionTestAccess::initChunkAllocation(
       &unmappedAlloc, 2u, VK_NULL_HANDLE, 0u, sizeof(freshBacking), nullptr, DxvkAllocationFlags());
 
-    // 1. D3D11Buffer::SelectDiscardMapPtr preserves existing map pointer on null
-    //    or unmapped allocations and never dereferences nullptr.
+    // D3D11Buffer::SelectDiscardMapPtr preserves existing map pointer on null
+    // or unmapped allocations and never dereferences nullptr.
     CHECK(D3D11Buffer::SelectDiscardMapPtr(existingBacking, nullptr) == existingBacking);
     CHECK(D3D11Buffer::SelectDiscardMapPtr(existingBacking, &unmappedAlloc) == existingBacking);
     CHECK(D3D11Buffer::SelectDiscardMapPtr(nullptr, nullptr) == nullptr);
+    CHECK(D3D11Buffer::SelectDiscardMapPtr(nullptr, &unmappedAlloc) == nullptr);
     CHECK(D3D11Buffer::SelectDiscardMapPtr(existingBacking, &mappedAlloc) == freshBacking);
+    CHECK(D3D11Buffer::SelectDiscardMapPtr(nullptr, &mappedAlloc) == freshBacking);
 
-    // 2. Verify MapBuffer(WRITE_DISCARD) OOM recovery contract for immediate and
-    //    deferred contexts across null return, unmapped fallback, and OOM throw.
-    struct MapFallbackResult {
-      HRESULT hr = E_FAIL;
-      bool    syncedGpu = false;
-      D3D11_MAPPED_SUBRESOURCE mapped = { };
-    };
+    // D3D11CommonTexture::SelectDiscardMapPtr and HasValidMappedSlice guard both
+    // DiscardStorage() and DiscardSlice() against null and unmapped allocations.
+    CHECK(D3D11CommonTexture::SelectDiscardMapPtr(existingBacking, nullptr) == existingBacking);
+    CHECK(D3D11CommonTexture::SelectDiscardMapPtr(existingBacking, &unmappedAlloc) == existingBacking);
+    CHECK(D3D11CommonTexture::SelectDiscardMapPtr(nullptr, nullptr) == nullptr);
+    CHECK(D3D11CommonTexture::SelectDiscardMapPtr(existingBacking, &mappedAlloc) == freshBacking);
 
-    auto simulateImmediateDiscardMap = [] (
-            void*                       currentMapPtr,
-            DxvkResourceAllocation*     discardResult,
-            bool                        throwsOom,
-            bool                        oomInjected,
-            VkDeviceSize                bufferSize) -> MapFallbackResult {
-      MapFallbackResult out = { };
-      out.mapped.pData = reinterpret_cast<void*>(uintptr_t(0xDEADBEEFull));
-      out.mapped.RowPitch = 0x1234u;
-      out.mapped.DepthPitch = 0x5678u;
-
-      try {
-        DxvkResourceAllocation* slice = nullptr;
-        try {
-          if (throwsOom)
-            throw DxvkOutOfMemoryError("simulated OOM");
-          slice = discardResult;
-          currentMapPtr = D3D11Buffer::SelectDiscardMapPtr(currentMapPtr, slice);
-        } catch (const DxvkOutOfMemoryError&) {
-          if (oomInjected)
-            throw;
-        }
-
-        if (!slice || !slice->mapPtr()) {
-          out.syncedGpu = true;
-          if (!currentMapPtr) {
-            out.mapped.pData = nullptr;
-            out.mapped.RowPitch = 0u;
-            out.mapped.DepthPitch = 0u;
-            out.hr = E_OUTOFMEMORY;
-            return out;
-          }
-          out.mapped.pData = currentMapPtr;
-          out.mapped.RowPitch = UINT(bufferSize);
-          out.mapped.DepthPitch = UINT(bufferSize);
-          out.hr = S_OK;
-          return out;
-        }
-
-        out.mapped.pData = slice->mapPtr();
-        out.mapped.RowPitch = UINT(bufferSize);
-        out.mapped.DepthPitch = UINT(bufferSize);
-        out.hr = S_OK;
-        return out;
-      } catch (const DxvkError& e) {
-        out.mapped.pData = nullptr;
-        out.mapped.RowPitch = 0u;
-        out.mapped.DepthPitch = 0u;
-        out.hr = e.isOutOfMemory() ? E_OUTOFMEMORY : E_FAIL;
-        return out;
-      }
-    };
-
-    auto simulateDeferredDiscardMap = [] (
-            DxvkResourceAllocation*     allocResult,
-            VkDeviceSize                bufferSize) -> MapFallbackResult {
-      MapFallbackResult out = { };
-      out.mapped.pData = reinterpret_cast<void*>(uintptr_t(0xDEADBEEFull));
-      out.mapped.RowPitch = 0x1234u;
-      out.mapped.DepthPitch = 0x5678u;
-
-      if (!allocResult || !allocResult->mapPtr()) {
-        out.mapped.pData = nullptr;
-        out.mapped.RowPitch = 0u;
-        out.mapped.DepthPitch = 0u;
-        out.hr = E_OUTOFMEMORY;
-        return out;
-      }
-
-      out.mapped.pData = allocResult->mapPtr();
-      out.mapped.RowPitch = UINT(bufferSize);
-      out.mapped.DepthPitch = UINT(bufferSize);
-      out.hr = S_OK;
-      return out;
-    };
-
-    // Normal non-OOM path: uses fresh slice with zero GPU sync.
-    auto rNormal = simulateImmediateDiscardMap(existingBacking, &mappedAlloc, false, false, 64u);
-    CHECK(rNormal.hr == S_OK);
-    CHECK(!rNormal.syncedGpu);
-    CHECK(rNormal.mapped.pData == freshBacking);
-    CHECK(rNormal.mapped.RowPitch == 64u);
-    CHECK(rNormal.mapped.DepthPitch == 64u);
-
-    // OOM null allocation with existing mapped slice: syncs GPU and reuses in-place.
-    auto rNullReuse = simulateImmediateDiscardMap(existingBacking, nullptr, false, false, 64u);
-    CHECK(rNullReuse.hr == S_OK);
-    CHECK(rNullReuse.syncedGpu);
-    CHECK(rNullReuse.mapped.pData == existingBacking);
-    CHECK(rNullReuse.mapped.RowPitch == 64u);
-    CHECK(rNullReuse.mapped.DepthPitch == 64u);
-
-    // OOM null allocation with unmapped existing slice: clean E_OUTOFMEMORY.
-    auto rNullUnmapped = simulateImmediateDiscardMap(nullptr, nullptr, false, false, 64u);
-    CHECK(rNullUnmapped.hr == E_OUTOFMEMORY);
-    CHECK(rNullUnmapped.syncedGpu);
-    CHECK(rNullUnmapped.mapped.pData == nullptr);
-    CHECK(rNullUnmapped.mapped.RowPitch == 0u);
-    CHECK(rNullUnmapped.mapped.DepthPitch == 0u);
-
-    // Real OOM throw (not injected): recovers via GPU sync + in-place reuse.
-    auto rThrowReuse = simulateImmediateDiscardMap(existingBacking, nullptr, true, false, 64u);
-    CHECK(rThrowReuse.hr == S_OK);
-    CHECK(rThrowReuse.syncedGpu);
-    CHECK(rThrowReuse.mapped.pData == existingBacking);
-
-    // Fault-injected OOM throw: preserves E_OUTOFMEMORY contract for lab tests.
-    auto rThrowInjected = simulateImmediateDiscardMap(existingBacking, nullptr, true, true, 64u);
-    CHECK(rThrowInjected.hr == E_OUTOFMEMORY);
-    CHECK(!rThrowInjected.syncedGpu);
-    CHECK(rThrowInjected.mapped.pData == nullptr);
-    CHECK(rThrowInjected.mapped.RowPitch == 0u);
-    CHECK(rThrowInjected.mapped.DepthPitch == 0u);
-
-    // Deferred context null / unmapped allocation: clean E_OUTOFMEMORY.
-    auto rDefNull = simulateDeferredDiscardMap(nullptr, 64u);
-    CHECK(rDefNull.hr == E_OUTOFMEMORY);
-    CHECK(rDefNull.mapped.pData == nullptr);
-    CHECK(rDefNull.mapped.RowPitch == 0u);
-    CHECK(rDefNull.mapped.DepthPitch == 0u);
-
-    auto rDefUnmapped = simulateDeferredDiscardMap(&unmappedAlloc, 64u);
-    CHECK(rDefUnmapped.hr == E_OUTOFMEMORY);
-    CHECK(rDefUnmapped.mapped.pData == nullptr);
-    CHECK(rDefUnmapped.mapped.RowPitch == 0u);
-    CHECK(rDefUnmapped.mapped.DepthPitch == 0u);
+    CHECK(!D3D11CommonTexture::HasValidMappedSlice(nullptr));
+    CHECK(!D3D11CommonTexture::HasValidMappedSlice(&unmappedAlloc));
+    CHECK(D3D11CommonTexture::HasValidMappedSlice(&mappedAlloc));
   }
 
 }
@@ -592,9 +554,10 @@ int main() {
   testEvictResourcesDefersDestructionOutsideLocks();
   testMoveDefragChunkRejectedAddDefersDestruction();
   testEvictResourcesAcceptedMovesToRelocationList();
+  testDeferredReleaseRespectsInlineCapacityBound();
   testRequestMakeResidentSafeUnderLock();
   testConcurrentEvictionAndDestructionStress();
-  testDiscardSliceNullSafetyAndMapOomRecovery();
+  testBufferAndTextureDiscardNullSafety();
 
   if (g_failures == 0) {
     std::printf("PASS dxvk_oom_eviction_test (all checks passed)\n");

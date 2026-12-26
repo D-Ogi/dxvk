@@ -270,6 +270,11 @@ namespace dxvk {
             UINT                        MapFlags,
             D3D11_MAPPED_SUBRESOURCE*   pMappedResource);
 
+    no_inline Rc<DxvkResourceAllocation> DiscardBufferSliceSlow(
+            D3D11Buffer*                pResource,
+            DxvkLocalAllocationCache*   pCache,
+            bool                        RespectOomInjection);
+
     no_inline HRESULT MapBufferDiscardFallback(
             D3D11Buffer*                pResource,
             VkDeviceSize                BufferSize,
