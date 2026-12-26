@@ -348,7 +348,7 @@ namespace {
     constexpr VkDeviceSize BudgetSize = 16ull << 20;
     auto& type = DxvkMemoryEvictionTestAccess::setupDeviceLocalType(*allocator, ChunkSize, BudgetSize);
 
-    constexpr uint32_t ResourceCount = 70u;
+    constexpr uint32_t ResourceCount = 96u;
     std::atomic<uint32_t> destroyed = { 0u };
 
     std::vector<Rc<TestPagedResource>> resources;
@@ -370,8 +370,33 @@ namespace {
       allocs.push_back(std::move(alloc));
     }
 
-    // 1. evictResources() must stop at deferredRelease.capacity() (64) without
-    //    growing the small_vector onto the heap.
+    // 1. Pre-reserved deferredRelease scans all 96 (>64) resources in a single
+    //    chunk completely without starvation and without growing under locks.
+    {
+      small_vector<Rc<DxvkPagedResource>, 64u> reservedDeferred;
+      reservedDeferred.reserve(ResourceCount + 64u);
+      const size_t capacityBefore = reservedDeferred.capacity();
+
+      {
+        std::unique_lock lock(DxvkMemoryEvictionTestAccess::allocatorMutex(*allocator));
+        DxvkMemoryEvictionTestAccess::evictResources(*allocator, type, reservedDeferred);
+
+        CHECK(reservedDeferred.size() == ResourceCount);
+        CHECK(reservedDeferred.capacity() == capacityBefore);
+        CHECK(destroyed.load(std::memory_order_relaxed) == 0u);
+      }
+
+      reservedDeferred.clear();
+      CHECK(destroyed.load(std::memory_order_relaxed) == 0u);
+    }
+
+    // Reset residency to Resident to test bounded inline capacity fallback.
+    for (auto& res : resources)
+      res->setResidency(DxvkResourceResidency::Resident);
+    type.devicePool.nextEvictChunk = ~0u;
+
+    // 2. Unreserved deferredRelease stops at its 64-entry inline capacity
+    //    without heap-allocating under locks.
     small_vector<Rc<DxvkPagedResource>, 64u> deferredRelease;
     {
       std::unique_lock lock(DxvkMemoryEvictionTestAccess::allocatorMutex(*allocator));
@@ -385,9 +410,9 @@ namespace {
     deferredRelease.clear();
     CHECK(destroyed.load(std::memory_order_relaxed) == 0u);
 
-    // 2. moveDefragChunk() with 70 stronger residency-changing entries already in
-    //    m_relocations must likewise stop at deferredRelease.capacity() (64) with
-    //    zero heap allocation.
+    // 3. moveDefragChunk() hitting capacity mid-chunk or on entry preserves
+    //    pool.nextDefragChunk so a killed chunk is never abandoned, and
+    //    completes normally once pre-reserved.
     for (uint32_t i = 0u; i < ResourceCount; i++) {
       CHECK(DxvkMemoryEvictionTestAccess::addRelocation(
         *allocator, Rc<DxvkPagedResource>(resources[i].ptr()), allocs[i].get(),
@@ -403,6 +428,26 @@ namespace {
 
       CHECK(deferredRelease.size() == 64u);
       CHECK(deferredRelease.is_embedded());
+      CHECK(type.devicePool.nextDefragChunk == 0u);
+
+      // Calling moveDefragChunk() when deferredRelease is already full on entry
+      // must also leave pool.nextDefragChunk untouched.
+      DxvkMemoryEvictionTestAccess::moveDefragChunk(*allocator, type, deferredRelease);
+
+      CHECK(deferredRelease.size() == 64u);
+      CHECK(deferredRelease.is_embedded());
+      CHECK(type.devicePool.nextDefragChunk == 0u);
+    }
+
+    deferredRelease.clear();
+    deferredRelease.reserve(ResourceCount + 64u);
+
+    {
+      std::unique_lock lock(DxvkMemoryEvictionTestAccess::allocatorMutex(*allocator));
+      DxvkMemoryEvictionTestAccess::moveDefragChunk(*allocator, type, deferredRelease);
+
+      CHECK(deferredRelease.size() == ResourceCount);
+      CHECK(type.devicePool.nextDefragChunk == ~0u);
     }
 
     deferredRelease.clear();

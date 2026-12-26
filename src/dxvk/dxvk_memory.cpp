@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <iomanip>
+#include <new>
 #include <optional>
 #include <sstream>
 
@@ -3017,6 +3018,11 @@ namespace dxvk {
           small_vector<Rc<DxvkPagedResource>, 64u>& deferredRelease) {
     auto& pool = type.devicePool;
 
+    // Leave pool.nextDefragChunk untouched if deferredRelease is already full
+    // so a killed chunk is never abandoned without being processed.
+    if (deferredRelease.size() >= deferredRelease.capacity())
+      return;
+
     // Ensure that we only process each chunk once
     uint32_t chunkIndex = std::exchange(pool.nextDefragChunk, ~0u);
 
@@ -3043,8 +3049,12 @@ namespace dxvk {
     for (auto a : pool.chunks[chunkIndex].allocations) {
       // Stop before exceeding deferredRelease's reserved capacity so
       // push_back never heap-allocates or throws std::bad_alloc under locks.
-      if (deferredRelease.size() >= deferredRelease.capacity())
+      // Restore pool.nextDefragChunk so the killed chunk is resumed next tick
+      // instead of being silently abandoned.
+      if (deferredRelease.size() >= deferredRelease.capacity()) {
+        pool.nextDefragChunk = chunkIndex;
         break;
+      }
 
       // If we can't find the resource by its cookie, it has probably
       // already been destroyed. This is fine since the allocation will
@@ -3351,8 +3361,23 @@ namespace dxvk {
 
     // Destroy any unconsumed Rc<DxvkPagedResource> references acquired during
     // defrag or eviction only after both m_resourceMutex and m_mutex are
-    // unlocked so ~DxvkPagedResource cannot self-deadlock.
+    // unlocked so ~DxvkPagedResource cannot self-deadlock. Pre-reserve outside
+    // all locks so scanning large chunks avoids starvation while still never
+    // heap-allocating under m_resourceMutex / m_mutex.
+    size_t resourceCount = 0u;
+
+    {
+      std::lock_guard<dxvk::mutex> resLock(m_resourceMutex);
+      resourceCount = m_resourceMap.size();
+    }
+
     small_vector<Rc<DxvkPagedResource>, 64u> deferredRelease;
+
+    try {
+      deferredRelease.reserve(std::max<size_t>(64u, resourceCount + 64u));
+    } catch (const std::bad_alloc&) {
+      // Keep the 64-entry inline capacity under severe host RAM exhaustion.
+    }
 
     {
       std::unique_lock lock(m_mutex);
