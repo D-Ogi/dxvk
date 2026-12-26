@@ -7,8 +7,9 @@ namespace dxvk {
   : m_device        (device),
     m_vkd           (device->vkd()),
     m_appendFence   (new sync::Fence()),
-    m_consumeFence  (new sync::Fence()),
-    m_writeBufferDescriptorsFn(getWriteBufferDescriptorFn()) {
+    m_consumeFence  (new sync::Fence()) {
+    m_writeBufferDescriptorsFn = initWriteBufferDescriptorFn();
+
     if ((m_device->canUseDescriptorHeap() || m_device->canUseDescriptorBuffer())
      && !m_device->isInlineExecution())
       m_thread = std::thread([this] { runWorker(); });
@@ -20,7 +21,25 @@ namespace dxvk {
     m_vkd           (nullptr),
     m_appendFence   (new sync::Fence()),
     m_consumeFence  (new sync::Fence()),
-    m_writeBufferDescriptorsFn(writeBufferFn) {
+    m_writeBufferDescriptorsFn(writeBufferFn),
+    m_fallbackWriteFn(writeBufferFn) {
+  }
+
+
+  DxvkDescriptorCopyWorker::DxvkDescriptorCopyWorker(
+          WriteBufferDescriptorsFn* fallbackWriteFn,
+          uint32_t                  uboDescriptorSize,
+          uint32_t                  ssboDescriptorSize)
+  : m_device        (nullptr),
+    m_vkd           (nullptr),
+    m_appendFence   (new sync::Fence()),
+    m_consumeFence  (new sync::Fence()),
+    m_fallbackWriteFn(fallbackWriteFn) {
+    if (fallbackWriteFn && probeRawBufferDescriptorLayout(
+          uboDescriptorSize, ssboDescriptorSize, fallbackWriteFn, m_probedRawBuffer))
+      m_writeBufferDescriptorsFn = &writeBufferDescriptorsProbedInline;
+    else
+      m_writeBufferDescriptorsFn = fallbackWriteFn;
   }
 
 
@@ -63,7 +82,7 @@ namespace dxvk {
   }
 
 
-  WriteBufferDescriptorsFn* DxvkDescriptorCopyWorker::getWriteBufferDescriptorFn() const {
+  WriteBufferDescriptorsFn* DxvkDescriptorCopyWorker::initWriteBufferDescriptorFn() {
     // HACK: Hard-code the RDNA2 raw buffer descriptor format for Steam Deck
     // in order to dodge significant API call overhead on 32-bit winevulkan.
     if (env::is32BitHostPlatform() && m_device->debugFlags().isClear()) {
@@ -82,43 +101,211 @@ namespace dxvk {
 
       if (isDeck && uboSize == 16u && ssboSize == 16u) {
         Logger::info("Steam Deck detected, using custom buffer descriptors!");
+        m_fallbackWriteFn = &writeBufferDescriptorsGeneric;
         return &writeBufferDescriptorsSteamDeck;
       }
     }
 
-    if (m_device->canUseDescriptorHeap())
-      return &writeBufferDescriptorsGeneric;
+    if (m_device->canUseDescriptorHeap()) {
+      m_fallbackWriteFn = &writeBufferDescriptorsGeneric;
 
-    if (m_device->canUseDescriptorBuffer())
+      if (m_device->debugFlags().isClear()) {
+        const auto& limits = m_device->properties().core.properties.limits;
+        auto uboSize  = m_device->getDescriptorProperties().getDescriptorTypeInfo(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).size;
+        auto ssboSize = m_device->getDescriptorProperties().getDescriptorTypeInfo(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).size;
+
+        if (limits.minUniformBufferOffsetAlignment <= 16u
+         && limits.minStorageBufferOffsetAlignment <= 16u
+         && probeRawBufferDescriptorLayout(uboSize, ssboSize, &writeBufferDescriptorsGeneric, m_probedRawBuffer)) {
+          Logger::info(str::format(
+            "DxvkDescriptorCopyWorker: probed inline raw buffer descriptor fast path "
+            "(dw1Mask=0x", std::hex, m_probedRawBuffer.dw1Mask,
+            ", dw3=0x", m_probedRawBuffer.dw3,
+            ", align=", std::dec, m_probedRawBuffer.sizeAlign, ")"));
+          return &writeBufferDescriptorsProbedInline;
+        }
+      }
+
+      return &writeBufferDescriptorsGeneric;
+    }
+
+    if (m_device->canUseDescriptorBuffer()) {
+      m_fallbackWriteFn = &writeBufferDescriptorsGetDescriptorExt;
       return &writeBufferDescriptorsGetDescriptorExt;
+    }
 
     return nullptr;
   }
 
 
+  bool DxvkDescriptorCopyWorker::probeRawBufferDescriptorLayout(
+          uint32_t                   uboDescriptorSize,
+          uint32_t                   ssboDescriptorSize,
+          WriteBufferDescriptorsFn*  probeWriteFn,
+          DxvkProbedRawBufferLayout& outLayout) const {
+    outLayout = { };
+
+    if (!probeWriteFn || uboDescriptorSize != 16u || ssboDescriptorSize != 16u)
+      return false;
+
+    struct ProbeCase {
+      uint64_t va;
+      uint32_t size;
+      bool     isNull;
+    };
+
+    // Cover every VA bit in [47:4] (both 0 and 1 across the 4 non-zero cases),
+    // verify both 4-byte-aligned and unaligned sizes, and check the null descriptor.
+    static constexpr uint64_t ProbedVaMask = 0x0000FFFFFFFFFFF0ull;
+    static constexpr std::array<ProbeCase, 5u> Cases = {{
+      { 0x0000123456789AB0ull, 0x00000100u, false },
+      { 0x0000FEDCBA987600ull, 0x00002000u, false },
+      { 0x0000AAAA55551140ull, 0x00010000u, false },
+      { 0x00005555AAAA0080ull, 0x00000101u, false },
+      { 0x0000000000000000ull, 0x00000000u, true  },
+    }};
+
+    constexpr uint64_t probedOnes =
+      Cases[0u].va | Cases[1u].va | Cases[2u].va | Cases[3u].va;
+    constexpr uint64_t probedZeros =
+      ~(Cases[0u].va & Cases[1u].va & Cases[2u].va & Cases[3u].va);
+    static_assert((probedOnes & probedZeros & ProbedVaMask) == ProbedVaMask,
+      "Raw buffer probe VAs must exercise every bit in [47:4] as both 0 and 1");
+    static_assert((probedOnes & ~ProbedVaMask) == 0ull,
+      "Raw buffer probe VAs must stay 16-byte aligned and below 2^48");
+
+    static constexpr std::array<VkDescriptorType, 2u> Types = {{
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    }};
+
+    constexpr uint32_t TotalProbes = uint32_t(Cases.size() * Types.size());
+    std::array<DxvkDescriptorCopyBuffer, TotalProbes> inputs = { };
+    std::array<DxvkDescriptor, TotalProbes> outputs;
+
+    // Poison output memory so partial writes cannot masquerade as valid zeros
+    for (auto& out : outputs)
+      std::memset(out.descriptor.data(), 0xCC, out.descriptor.size());
+
+    uint32_t idx = 0u;
+    for (VkDescriptorType type : Types) {
+      for (const auto& c : Cases) {
+        inputs[idx].gpuAddress = c.va;
+        inputs[idx].size = c.size;
+        inputs[idx].indexInSet = uint16_t(idx);
+        inputs[idx].descriptorType = uint16_t(type);
+        idx += 1u;
+      }
+    }
+
+    probeWriteFn(this, outputs.data(), TotalProbes, inputs.data());
+
+    auto readDwords = [] (const DxvkDescriptor& desc) {
+      std::array<uint32_t, 4u> d = { };
+      std::memcpy(d.data(), desc.descriptor.data(), sizeof(d));
+      return d;
+    };
+
+    // Derive candidate layout from UBO case 0 and unaligned UBO case 3
+    const auto d0 = readDwords(outputs[0u]);
+    if (d0[0u] != uint32_t(Cases[0u].va))
+      return false;
+    if ((d0[1u] & 0xFFFFu) != uint32_t(Cases[0u].va >> 32u))
+      return false;
+    if (d0[2u] != Cases[0u].size)
+      return false;
+    if (d0[3u] == 0u)
+      return false;
+
+    const uint32_t dw1Mask = d0[1u] & ~0xFFFFu;
+    const uint32_t dw3     = d0[3u];
+
+    const auto d3 = readDwords(outputs[3u]);
+    uint32_t sizeAlign = 0u;
+    if (d3[2u] == Cases[3u].size)
+      sizeAlign = 1u;
+    else if (d3[2u] == ((Cases[3u].size + 3u) & ~3u))
+      sizeAlign = 4u;
+    else
+      return false;
+
+    // Validate every UBO and SSBO probe against the derived layout
+    idx = 0u;
+    for (size_t t = 0u; t < Types.size(); t++) {
+      for (const auto& c : Cases) {
+        const auto d = readDwords(outputs[idx++]);
+
+        if (c.isNull) {
+          if (d[0u] != 0u || d[1u] != 0u || d[2u] != 0u || d[3u] != 0u)
+            return false;
+        } else {
+          const uint32_t expectedDw0 = uint32_t(c.va);
+          const uint32_t expectedDw1 = (uint32_t(c.va >> 32u) & 0xFFFFu) | dw1Mask;
+          const uint32_t expectedDw2 = (c.size + (sizeAlign - 1u)) & ~(sizeAlign - 1u);
+
+          if (d[0u] != expectedDw0 || d[1u] != expectedDw1 || d[2u] != expectedDw2 || d[3u] != dw3)
+            return false;
+        }
+      }
+    }
+
+    outLayout.valid     = true;
+    outLayout.dw1Mask   = dw1Mask;
+    outLayout.dw3       = dw3;
+    outLayout.sizeAlign = sizeAlign;
+    outLayout.nullDesc  = { 0u, 0u, 0u, 0u };
+    return true;
+  }
+
+
   void DxvkDescriptorCopyWorker::processBlock(Block& block) {
-    // Local memory for uniform buffers descriptors in each set
+    // Local memory for uniform buffer descriptors batched across ranges
     std::array<DxvkDescriptor, MaxNumUniformBufferSlots> scratchDescriptors;
 
     DxvkDescriptorCopy e = { };
     e.descriptors = block.descriptors.data();
     e.buffers = block.buffers.data();
 
-    for (uint32_t i = 0u; i < block.rangeCount; i++) {
-      const auto& range = block.ranges[i];
+    uint32_t i = 0u;
 
-      if (range.bufferCount) {
-        m_writeBufferDescriptorsFn(this,
-          scratchDescriptors.data(), range.bufferCount, e.buffers);
+    while (i < block.rangeCount) {
+      uint32_t batchEnd = i;
+      uint32_t batchBuffers = 0u;
 
-        for (uint32_t j = 0u; j < range.bufferCount; j++)
-          e.descriptors[e.buffers[j].indexInSet] = &scratchDescriptors[j];
+      while (batchEnd < block.rangeCount) {
+        const uint32_t nextBuffers = block.ranges[batchEnd].bufferCount;
+
+        if (batchBuffers > 0u && batchBuffers + nextBuffers > MaxNumUniformBufferSlots)
+          break;
+
+        batchBuffers += nextBuffers;
+        batchEnd += 1u;
+
+        if (batchBuffers >= MaxNumUniformBufferSlots)
+          break;
       }
 
-      range.layout->update(range.descriptorMemory, e.descriptors);
+      if (batchBuffers > 0u) {
+        m_writeBufferDescriptorsFn(this,
+          scratchDescriptors.data(), batchBuffers, e.buffers);
+      }
 
-      e.descriptors += range.descriptorCount;
-      e.buffers += range.bufferCount;
+      uint32_t scratchOffset = 0u;
+
+      for (uint32_t r = i; r < batchEnd; r++) {
+        const auto& range = block.ranges[r];
+
+        for (uint32_t j = 0u; j < range.bufferCount; j++)
+          e.descriptors[e.buffers[j].indexInSet] = &scratchDescriptors[scratchOffset + j];
+
+        range.layout->update(range.descriptorMemory, e.descriptors);
+
+        e.descriptors += range.descriptorCount;
+        e.buffers += range.bufferCount;
+        scratchOffset += range.bufferCount;
+      }
+
+      i = batchEnd;
     }
 
     // Reset scalar counts only; avoid a 102 KiB zero-fill on every flush.
@@ -165,37 +352,83 @@ namespace dxvk {
           DxvkDescriptor*           descriptors,
           uint32_t                  bufferCount,
     const DxvkDescriptorCopyBuffer* bufferInfos) {
-    // Batch API calls to avoid overhead, especially on 32-bit
-    constexpr size_t MaxWrites = 32u;
+    // Batch API calls with fixed stack arrays to avoid per-call overhead
+    constexpr uint32_t MaxWrites = 64u;
 
-    small_vector<VkHostAddressRangeEXT, MaxWrites> hostRanges;
-    small_vector<VkDeviceAddressRangeEXT, MaxWrites> bufferRanges;
-    small_vector<VkResourceDescriptorInfoEXT, MaxWrites> writes;
+    std::array<VkHostAddressRangeEXT,       MaxWrites> hostRanges;
+    std::array<VkDeviceAddressRangeEXT,     MaxWrites> bufferRanges;
+    std::array<VkResourceDescriptorInfoEXT, MaxWrites> writes;
+
+    uint32_t writeCount = 0u;
 
     for (uint32_t i = 0u; i < bufferCount; i++) {
-      auto& buffer = bufferInfos[i];
+      const auto& buffer = bufferInfos[i];
 
-      hostRanges.push_back(descriptors[i].getHostAddressRange());
+      hostRanges[writeCount] = descriptors[i].getHostAddressRange();
 
-      auto& bufferRange = bufferRanges.emplace_back();
+      auto& bufferRange = bufferRanges[writeCount];
       bufferRange.address = buffer.gpuAddress;
       bufferRange.size = buffer.size;
 
-      auto& write = writes.emplace_back();
-      write.sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+      auto& write = writes[writeCount];
+      write = { VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT };
       write.type = VkDescriptorType(buffer.descriptorType);
 
       if (buffer.size)
         write.data.pAddressRange = &bufferRange;
 
-      if (writes.size() == MaxWrites || i + 1u == bufferCount) {
-        worker->m_vkd->vkWriteResourceDescriptorsEXT(worker->m_vkd->device(),
-          writes.size(), writes.data(), hostRanges.data());
+      writeCount += 1u;
 
-        hostRanges.clear();
-        bufferRanges.clear();
-        writes.clear();
+      if (writeCount == MaxWrites || i + 1u == bufferCount) {
+        worker->m_vkd->vkWriteResourceDescriptorsEXT(worker->m_vkd->device(),
+          writeCount, writes.data(), hostRanges.data());
+
+        writeCount = 0u;
       }
+    }
+  }
+
+
+  void DxvkDescriptorCopyWorker::writeBufferDescriptorsProbedInline(
+    const DxvkDescriptorCopyWorker* worker,
+          DxvkDescriptor*           descriptors,
+          uint32_t                  bufferCount,
+    const DxvkDescriptorCopyBuffer* bufferInfos) {
+    const auto& layout = worker->m_probedRawBuffer;
+    const uint32_t alignMask = layout.sizeAlign - 1u;
+    const uint32_t maxAlignedSize = UINT32_MAX - alignMask;
+
+    constexpr uint64_t ProbedVaMask = 0x0000FFFFFFFFFFF0ull;
+
+    for (uint32_t i = 0u; i < bufferCount; i++) {
+      auto& descriptor = descriptors[i];
+      const auto& buffer = bufferInfos[i];
+
+      const bool supportedType =
+        buffer.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ||
+        buffer.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+
+      if (unlikely(!supportedType
+                || (buffer.size
+                 && (!buffer.gpuAddress
+                  || (buffer.gpuAddress & ~ProbedVaMask) != 0u
+                  || buffer.size > maxAlignedSize)))) {
+        worker->m_fallbackWriteFn(worker, &descriptor, 1u, &buffer);
+        continue;
+      }
+
+      std::array<uint32_t, 4u> rawDescriptor;
+
+      if (likely(buffer.size)) {
+        rawDescriptor[0u] = uint32_t(buffer.gpuAddress);
+        rawDescriptor[1u] = (uint32_t(buffer.gpuAddress >> 32u) & 0xFFFFu) | layout.dw1Mask;
+        rawDescriptor[2u] = (buffer.size + alignMask) & ~alignMask;
+        rawDescriptor[3u] = layout.dw3;
+      } else {
+        rawDescriptor = layout.nullDesc;
+      }
+
+      std::memcpy(descriptor.descriptor.data(), rawDescriptor.data(), sizeof(rawDescriptor));
     }
   }
 

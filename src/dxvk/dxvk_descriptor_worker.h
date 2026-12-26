@@ -56,6 +56,24 @@ namespace dxvk {
 
 
   /**
+   * \brief Probed 16-byte raw buffer descriptor layout
+   *
+   * Populated at worker construction via a runtime self-probe against
+   * \c vkWriteResourceDescriptorsEXT. Valid only when both uniform and
+   * storage buffer descriptors are 16 bytes, encode VA[31:0] in dword 0,
+   * VA[47:32] plus constant upper bits in dword 1, exact or 4-byte-aligned
+   * size in dword 2, a non-zero constant in dword 3, and all zeros for null.
+   */
+  struct DxvkProbedRawBufferLayout {
+    bool                    valid     = false;
+    uint32_t                dw1Mask   = 0u;
+    uint32_t                dw3       = 0u;
+    uint32_t                sizeAlign = 1u;
+    std::array<uint32_t, 4> nullDesc  = { };
+  };
+
+
+  /**
    * \brief Descriptor copy worker
    *
    * Off-loads descriptor uploads to a worker thread using a small
@@ -79,6 +97,20 @@ namespace dxvk {
      * \param [in] writeBufferFn Callback used to materialize buffer descriptors
      */
     explicit DxvkDescriptorCopyWorker(WriteBufferDescriptorsFn* writeBufferFn);
+
+    /**
+     * \brief Creates a host-only worker that runs the raw buffer self-probe
+     *
+     * Used by host unit tests to exercise the production self-probe, inline
+     * 4-dword emitter, and fallback guards without a Vulkan device.
+     * \param [in] fallbackWriteFn Callback invoked by the probe and fallbacks
+     * \param [in] uboDescriptorSize Reported uniform buffer descriptor size
+     * \param [in] ssboDescriptorSize Reported storage buffer descriptor size
+     */
+    DxvkDescriptorCopyWorker(
+            WriteBufferDescriptorsFn* fallbackWriteFn,
+            uint32_t                  uboDescriptorSize,
+            uint32_t                  ssboDescriptorSize);
 
     ~DxvkDescriptorCopyWorker();
 
@@ -125,6 +157,22 @@ namespace dxvk {
     }
 
     /**
+     * \brief Queries whether the runtime self-probed raw buffer writer is active
+     * \returns \c true if raw buffer descriptors are written inline without API calls
+     */
+    bool usesProbedRawBufferWriter() const {
+      return m_probedRawBuffer.valid;
+    }
+
+    /**
+     * \brief Returns the probed raw buffer descriptor parameters
+     * \returns Probed layout (valid only if \c usesProbedRawBufferWriter is true)
+     */
+    const DxvkProbedRawBufferLayout& getProbedRawBufferLayout() const {
+      return m_probedRawBuffer;
+    }
+
+    /**
      * \brief Flushes pending copies and retrieves sync handle
      *
      * The sync point can be used to ensure that all previously recorded
@@ -148,6 +196,8 @@ namespace dxvk {
     Rc<sync::Fence> m_consumeFence;
 
     WriteBufferDescriptorsFn* m_writeBufferDescriptorsFn = nullptr;
+    WriteBufferDescriptorsFn* m_fallbackWriteFn          = nullptr;
+    DxvkProbedRawBufferLayout m_probedRawBuffer          = { };
 
     struct alignas(CACHE_LINE_SIZE) Block {
       size_t descriptorCount  = 0u;
@@ -170,13 +220,25 @@ namespace dxvk {
 
     Block* flushBlock();
 
-    WriteBufferDescriptorsFn* getWriteBufferDescriptorFn() const;
+    WriteBufferDescriptorsFn* initWriteBufferDescriptorFn();
+
+    bool probeRawBufferDescriptorLayout(
+            uint32_t                  uboDescriptorSize,
+            uint32_t                  ssboDescriptorSize,
+            WriteBufferDescriptorsFn* probeWriteFn,
+            DxvkProbedRawBufferLayout& outLayout) const;
 
     void processBlock(Block& block);
 
     void runWorker();
 
     static void writeBufferDescriptorsGeneric(
+      const DxvkDescriptorCopyWorker* worker,
+            DxvkDescriptor*           descriptors,
+            uint32_t                  bufferCount,
+      const DxvkDescriptorCopyBuffer* bufferInfos);
+
+    static void writeBufferDescriptorsProbedInline(
       const DxvkDescriptorCopyWorker* worker,
             DxvkDescriptor*           descriptors,
             uint32_t                  bufferCount,
