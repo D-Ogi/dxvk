@@ -310,6 +310,48 @@ namespace {
       afterStdError++;
     }, false, seq);
     check(ok && afterStdError == 1, "exception: direct execution recovers after non-DxvkError");
+
+    // [M2] Regression 1: outer command (seq 4) succeeds and defers chunk A (seq 5, succeeds),
+    // chunk B (seq 6, throws DxvkError), and chunk C (seq 7, skipped). Sequence counter must
+    // stay monotonic (never regress from 5 back to 4) and finish at 7.
+    int deferredARan = 0;
+    int deferredCRan = 0;
+    ok = cs.executeInlineDirect([&] (dxvk::DxvkContext*) {
+      cs.dispatchChunk(makeSingleUseChunk(pool, [&] (dxvk::DxvkContext*) {
+        deferredARan++;
+      }));
+      cs.dispatchChunk(makeSingleUseChunk(pool, [&] (dxvk::DxvkContext*) {
+        check(cs.lastSequenceNumber() == 5u, "exception-m2: deferred chunk A advanced seq to 5");
+        throw dxvk::DxvkError("deferred chunk B failed");
+      }));
+      cs.dispatchChunk(makeSingleUseChunk(pool, [&] (dxvk::DxvkContext*) {
+        deferredCRan++;
+      }));
+    }, true, seq);
+    check(ok && seq == 4u, "exception-m2: outer direct ran with seq 4");
+    check(deferredARan == 1 && deferredCRan == 0, "exception-m2: chunk A ran once, chunk C skipped");
+    check(cs.lastSequenceNumber() == 7u, "exception-m2: sequence monotonically advanced to 7 after deferred DxvkError");
+
+    // [M2] Regression 2: non-DxvkError thrown after deferring an ordered chunk must still
+    // advance the sequence counter past both the outer command (seq 8) and deferred chunk (seq 9).
+    bool caughtDeferredStd = false;
+    try {
+      cs.executeInlineDirect([&] (dxvk::DxvkContext*) {
+        cs.dispatchChunk(makeSingleUseChunk(pool, [] (dxvk::DxvkContext*) { }));
+        throw std::runtime_error("outer non-dxvk error with deferred chunk");
+      }, true, seq);
+    } catch (const std::runtime_error&) {
+      caughtDeferredStd = true;
+    }
+    check(caughtDeferredStd, "exception-m2: non-DxvkError with deferred chunk propagated");
+    check(cs.lastSequenceNumber() == 9u, "exception-m2: sequence monotonically advanced to 9 after catch (...)");
+
+    int afterM2 = 0;
+    ok = cs.executeInlineDirect([&] (dxvk::DxvkContext*) {
+      afterM2++;
+    }, true, seq);
+    check(ok && afterM2 == 1 && seq == 10u && cs.lastSequenceNumber() == 10u,
+      "exception-m2: post-abort direct execution continues cleanly at seq 10");
   }
 
 

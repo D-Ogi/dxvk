@@ -3471,8 +3471,8 @@ namespace dxvk {
             cBindingCount   = bindingCount,
             cInputs         = std::move(inputs)
           ] (DxvkContext* ctx) {
-            ctx->setInputLayout(cAttributeCount, &cInputs[0],
-              cBindingCount, &cInputs[cAttributeCount]);
+            ctx->setInputLayout(cAttributeCount, cInputs.data(),
+              cBindingCount, cInputs.data() + cAttributeCount);
           });
           return;
         }
@@ -5953,7 +5953,7 @@ namespace dxvk {
     if (Length <= MaxDirectUpdateSize && !((Offset | Length) & 0x3)) {
       if constexpr (!IsDeferred) {
         if (likely(GetTypedContext()->CanEmitCsInline())) {
-          std::array<uint32_t, MaxDirectUpdateSize / sizeof(uint32_t)> inlineData;
+          std::array<uint32_t, MaxDirectUpdateSize / sizeof(uint32_t)> inlineData = { };
           std::memcpy(inlineData.data(), pSrcData, Length);
 
           EmitCs([

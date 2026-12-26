@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "dxvk_cs.h"
 
 namespace dxvk {
@@ -179,6 +181,44 @@ namespace dxvk {
   }
 
 
+  void DxvkCsThread::advanceInlineCountersOnAbort(
+          DxvkCsQueue       queue,
+          uint64_t          seq) {
+    // Neither this command nor any chunk deferred behind it will execute,
+    // but their sequence numbers were handed out already. Advance each
+    // queue counter once to its monotonic maximum so that counters never
+    // regress backwards and nothing waits for a dropped chunk.
+    uint64_t currOrdered = m_seqOrdered.load(std::memory_order_relaxed);
+    uint64_t currHighPrio = m_seqHighPrio.load(std::memory_order_relaxed);
+    uint64_t maxOrdered = currOrdered;
+    uint64_t maxHighPrio = currHighPrio;
+
+    if (seq) {
+      if (queue == DxvkCsQueue::Ordered)
+        maxOrdered = std::max(maxOrdered, seq);
+      else
+        maxHighPrio = std::max(maxHighPrio, seq);
+    }
+
+    for (const auto& entry : m_inlineDeferred) {
+      if (entry.second.seq) {
+        if (entry.first == DxvkCsQueue::Ordered)
+          maxOrdered = std::max(maxOrdered, entry.second.seq);
+        else
+          maxHighPrio = std::max(maxHighPrio, entry.second.seq);
+      }
+    }
+
+    m_inlineDeferred.clear();
+
+    if (maxOrdered > currOrdered)
+      m_seqOrdered.store(maxOrdered, std::memory_order_release);
+
+    if (maxHighPrio > currHighPrio)
+      m_seqHighPrio.store(maxHighPrio, std::memory_order_release);
+  }
+
+
   void DxvkCsThread::handleInlineError(
           DxvkCsQueue       queue,
           uint64_t          seq,
@@ -186,19 +226,7 @@ namespace dxvk {
     Logger::err("Exception executing CS chunk inline!");
     Logger::err(error.message());
 
-    // Neither this chunk nor any chunk deferred behind it will execute,
-    // but their sequence numbers were handed out already. Advance the
-    // counters so that nothing waits for a chunk that is gone. The
-    // entries keep their order, so the counters do not go backwards.
-    if (seq)
-      getCounter(queue).store(seq);
-
-    for (const auto& entry : m_inlineDeferred) {
-      if (entry.second.seq)
-        getCounter(entry.first).store(entry.second.seq);
-    }
-
-    m_inlineDeferred.clear();
+    advanceInlineCountersOnAbort(queue, seq);
 
     if (m_device != nullptr)
       m_device->setDeferredError(DxvkDeferredError::Failed);
@@ -245,9 +273,9 @@ namespace dxvk {
       handleInlineError(queue, seq, e);
     } catch (...) {
       // An exception that this function does not handle must not leave the
-      // thread marked as busy: every later chunk would be deferred behind a
-      // chunk that has already finished, and none of them would ever run.
-      m_inlineDeferred.clear();
+      // thread marked as busy or drop handed-out sequence numbers.
+      chunk = DxvkCsChunkRef();
+      advanceInlineCountersOnAbort(queue, seq);
       m_inlineBusy = false;
       throw;
     }

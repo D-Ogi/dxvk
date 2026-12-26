@@ -638,7 +638,7 @@ namespace dxvk {
         if (seq)
           outSeq = seq;
       } catch (...) {
-        m_inlineDeferred.clear();
+        advanceInlineCountersOnAbort(DxvkCsQueue::Ordered, seq);
         m_inlineBusy = false;
         throw;
       }
@@ -744,6 +744,10 @@ namespace dxvk {
             bool              sequenced);
 
     void drainInlineDeferred();
+
+    void advanceInlineCountersOnAbort(
+            DxvkCsQueue       queue,
+            uint64_t          seq);
 
     void handleInlineError(
             DxvkCsQueue       queue,

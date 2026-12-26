@@ -1,5 +1,7 @@
 #pragma once
 
+#include <exception>
+
 #include "../util/util_time.h"
 
 #include "../util/sync/sync_signal.h"
@@ -304,6 +306,14 @@ namespace dxvk {
       return m_inlineExecution;
     }
 
+    bool IsInlineLockedByCurrentThread() const {
+      return m_csThread.isInlineLockedByCurrentThread();
+    }
+
+    void MarkInlineFlushPending() {
+      m_inlineFlushPending = true;
+    }
+
     class InlineBatchGuard {
     public:
       explicit InlineBatchGuard(D3D11ImmediateContext* ctx)
@@ -329,7 +339,9 @@ namespace dxvk {
 
           if (!m_wasLocked && unlikely(m_ctx->m_inlineFlushPending)) {
             m_ctx->m_inlineFlushPending = false;
-            m_ctx->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+
+            if (likely(std::uncaught_exceptions() == 0))
+              m_ctx->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
           }
         }
       }

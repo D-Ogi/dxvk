@@ -1260,8 +1260,13 @@ namespace dxvk {
         GetTypedContext()->EmitCsChunk(std::move(m_csChunk));
         m_csChunk = AllocCsChunk();
 
-        if constexpr (!IsDeferred && AllowFlush)
-          GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+        if constexpr (!IsDeferred && AllowFlush) {
+          if (unlikely(GetTypedContext()->CanEmitCsInline()
+                    && GetTypedContext()->IsInlineLockedByCurrentThread()))
+            GetTypedContext()->MarkInlineFlushPending();
+          else
+            GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+        }
 
         m_csChunk->push(command);
       }
@@ -1281,8 +1286,13 @@ namespace dxvk {
         GetTypedContext()->EmitCsChunk(std::move(m_csChunk));
         m_csChunk = AllocCsChunk();
 
-        if constexpr (!IsDeferred && AllowFlush)
-          GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+        if constexpr (!IsDeferred && AllowFlush) {
+          if (unlikely(GetTypedContext()->CanEmitCsInline()
+                    && GetTypedContext()->IsInlineLockedByCurrentThread()))
+            GetTypedContext()->MarkInlineFlushPending();
+          else
+            GetTypedContext()->ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+        }
 
         // We must record this command after the potential
         // flush since the caller may still access the data

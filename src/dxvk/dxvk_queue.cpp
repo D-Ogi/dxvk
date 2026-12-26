@@ -403,6 +403,7 @@ namespace dxvk {
           DxvkSubmitEntry&    entry,
           uint64_t            submissionTimeout) {
     auto vk = m_device->vkd();
+    bool waitSucceeded = false;
 
     if (entry.submit.cmdList != nullptr) {
       VkResult status = m_lastError.load();
@@ -420,7 +421,9 @@ namespace dxvk {
         // DEVICE_LOST from the driver for some reason.
         status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
 
-        if (status == VK_TIMEOUT) {
+        if (status == VK_SUCCESS) {
+          waitSucceeded = true;
+        } else if (status == VK_TIMEOUT) {
           Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
           status = VK_ERROR_DEVICE_LOST;
         }
@@ -452,7 +455,7 @@ namespace dxvk {
       entry.submit.cmdList->notifyObjects();
 
     { std::unique_lock<dxvk::mutex> lock(m_mutex);
-      if (m_inline && entry.submit.cmdList != nullptr) {
+      if (m_inline && waitSucceeded && entry.submit.cmdList != nullptr) {
         if (entry.timelines.graphics > m_inlineObservedGraphics)
           m_inlineObservedGraphics = entry.timelines.graphics;
         if (entry.timelines.transfer > m_inlineObservedTransfer)
