@@ -44,6 +44,14 @@ namespace dxvk {
       m_canUseLocalCache = m_cacheMemoryTypes != 0u;
     }
 
+    // Plain uniform buffers cannot be written by shader UAVs or transform feedback
+    const VkBufferUsageFlags nonTransferUsage = m_info.usage &
+      ~(VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    m_isPlainUniformBuffer = !m_info.flags
+      && nonTransferUsage == VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+
     // Create and assign actual buffer resource
     assignStorage(allocateStorage());
   }

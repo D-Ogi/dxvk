@@ -365,12 +365,33 @@ namespace dxvk {
       pMappedResource->RowPitch   = bufferSize;
       pMappedResource->DepthPitch = bufferSize;
 
-      EmitCs([
-        cBuffer      = pResource->GetBuffer(),
-        cBufferSlice = std::move(bufferSlice)
-      ] (DxvkContext* ctx) mutable {
-        ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
-      });
+      // In inline execution mode when no prior CS commands or pending init
+      // commands exist, execute invalidateBuffer directly to avoid
+      // Rc<DxvkBuffer> refcount traffic and CS chunk serialization while
+      // preserving strict FIFO order with respect to init and draw commands.
+      if (!m_csChunk->empty()
+       || m_csDataType != D3D11CmdType::None
+       || unlikely(m_initHasPending->load(std::memory_order_acquire))
+       || !m_csThread.executeInlineDirect([
+            cBuffer = pResource->GetBufferPtr(),
+            &bufferSlice
+          ] (DxvkContext* ctx) {
+            ctx->invalidateBuffer(cBuffer, std::move(bufferSlice));
+          })) {
+        EmitCs([
+          cBuffer      = pResource->GetBuffer(),
+          cBufferSlice = std::move(bufferSlice)
+        ] (DxvkContext* ctx) mutable {
+          ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
+        });
+      } else {
+        m_directInlineCmdCount += 1u;
+
+        // Bound memory growth for pure discard loops without draws or explicit flushes
+        if (unlikely((m_directInlineCmdCount & 511u) == 0u)
+         && likely(!IsInlineLockedByCurrentThread()))
+          ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+      }
 
       // Ignore small buffers here. These are often updated per
       // draw and won't contribute much to memory waste anyway.
@@ -1332,6 +1353,9 @@ namespace dxvk {
     uint64_t chunkId = GetCurrentSequenceNumber();
     uint64_t submissionId = m_submissionFence->value();
 
+    if (unlikely(chunkId == m_flushSeqNum && m_directInlineCmdCount > 0u))
+      chunkId += std::max<uint64_t>(1u, m_directInlineCmdCount >> 9u);
+
     if (m_flushTracker.considerFlush(FlushType, chunkId, submissionId, m_estimatedCost))
       ExecuteFlush(FlushType, nullptr, false);
   }
@@ -1342,7 +1366,7 @@ namespace dxvk {
           HANDLE                      hEvent,
           BOOL                        Synchronize) {
     // Exit early if there's nothing to do
-    if (!GetPendingCsChunks() && !hEvent) {
+    if (!GetPendingCsChunks() && !m_directInlineCmdCount && !hEvent) {
       if (Synchronize)
         m_device->waitForSubmission(m_submissionId);
       return;
@@ -1386,6 +1410,7 @@ namespace dxvk {
 
     // Notify flush tracker about the flush
     m_flushSeqNum = m_csSeqNum;
+    m_directInlineCmdCount = 0u;
     m_flushTracker.notifyFlush(m_flushSeqNum, submissionId);
 
     // If necessary, block calling thread until the

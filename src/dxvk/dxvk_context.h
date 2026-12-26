@@ -936,6 +936,10 @@ namespace dxvk {
       const Rc<DxvkBuffer>&           buffer,
             Rc<DxvkResourceAllocation>&& slice);
 
+    void invalidateBuffer(
+            DxvkBuffer*               buffer,
+            Rc<DxvkResourceAllocation>&& slice);
+
     /**
      * \brief Ensures that buffer will not be relocated
      *
@@ -2305,7 +2309,8 @@ namespace dxvk {
 
     template<bool AlwaysTrack>
     force_inline void trackUniformBufferBinding(const DxvkShaderDescriptor& binding, const DxvkBufferSlice& slice) {
-      if (AlwaysTrack || unlikely(slice.buffer()->hasGfxStores())) {
+      if ((AlwaysTrack && unlikely(!slice.buffer()->isPlainUniformBuffer()))
+       || unlikely(slice.buffer()->hasGfxStores())) {
         accessBuffer(DxvkCmdBuffer::ExecBuffer, slice,
           util::pipelineStages(binding.getStageMask()), binding.getAccess(), DxvkAccessOp::None);
       }

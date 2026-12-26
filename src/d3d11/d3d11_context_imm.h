@@ -218,6 +218,7 @@ namespace dxvk {
 
     DxvkCsThread            m_csThread;
     uint64_t                m_csSeqNum = 0ull;
+    uint32_t                m_directInlineCmdCount = 0u;
     DxvkCsChunkRef          m_spareChunk;
 
     const std::atomic<bool>* m_initHasPending = nullptr;

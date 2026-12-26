@@ -22,6 +22,7 @@
 //
 // Bez pracy nie ma kołaczy: no cake without work. Here the work is only the bookkeeping that a rundown needs.
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <unordered_map>
@@ -37,7 +38,7 @@
 namespace dxvk::ddi {
 
   class MemoryReporter {
-
+    friend struct MemoryReporterTestAccess;
   public:
 
     explicit MemoryReporter(const BC250_DXVK_SHELL_SERVICES& Services);
@@ -65,6 +66,12 @@ namespace dxvk::ddi {
     void SetReporting(bool Enabled);
 
     void Report();
+
+    // Sets the allocator's packed memory-free state pointer ((completedEpoch << 32) | inFlight)
+    // used to guard the per-slot VkDeviceMemory resolution cache against handle reuse.
+    void SetMemoryFreeState(const std::atomic<uint64_t>* State) {
+      m_freeState = State;
+    }
 
     // Tracked resources, for the host test
     size_t TrackedCount() const;
@@ -107,10 +114,22 @@ namespace dxvk::ddi {
     // The most mappings of one slot: the current storage and the other kept storages
     static constexpr uint32_t MaxMappings = 1u + DxvkBuffer::MaxRetainedStorages;
 
+    // Small per-slot cache of VkDeviceMemory -> (KMT allocation, bytes) guarded
+    // by DxvkMemoryAllocator::memoryFreeState() so rotating across 2-4 mapped
+    // suballocation slabs avoids cross-DLL ResolveMemory calls without ever
+    // returning stale metadata during or after vkFreeMemory.
+    static constexpr uint32_t MemoryCacheSize = 4u;
+
+    struct MemoryCacheEntry {
+      VkDeviceMemory          memory     = VK_NULL_HANDLE;
+      UINT64                  allocation = 0u;
+      UINT64                  bytes      = 0u;
+    };
+
     // One DXVK object of a tracked resource and its observer. Slot 0 is the buffer or image of the resource,
     // slot 1 + i the buffer of subresource i of a texture with mapped buffers.
     class Slot final : public DxvkStorageObserver {
-
+      friend struct MemoryReporterTestAccess;
     public:
 
       void storageChanged(
@@ -142,12 +161,16 @@ namespace dxvk::ddi {
       Rc<DxvkPagedResource>   object;
 
       // Device thread only: the mapping of the current storage as last published, and the storage; the memory
-      // object of the current storage with the answer of ResolveMemory for it; the kept storages that are mapped
+      // object of the current storage with the answer of ResolveMemory for it; an epoch-guarded 4-entry cache
+      // of recently resolved memory objects; and the kept storages that are mapped
       Mapping                 current = { };
       const DxvkResourceAllocation* currentStorage = nullptr;
       VkDeviceMemory          memory  = VK_NULL_HANDLE;
       UINT64                  memoryAllocation = 0u;
       UINT64                  memoryBytes = 0u;
+      std::array<MemoryCacheEntry, MemoryCacheSize> memoryCache = { };
+      uint64_t                memoryCacheEpoch = 0u;
+      uint32_t                memoryCacheCount = 0u;
       DxvkBuffer*             keeper  = nullptr;
       std::unique_ptr<Instance[]> kept;
       uint32_t                keptCount = 0u;
@@ -155,13 +178,16 @@ namespace dxvk::ddi {
 
     private:
 
+      UINT64 ResolveMemoryHandle(VkDeviceMemory mem, uint64_t epoch, UINT64& outBytes);
+
       Mapping Resolve(DxvkResourceAllocation* storage, bool renamed);
 
       void Publish();
 
       std::atomic<uint32_t>   m_seq        = { 0u };
       std::atomic<uint32_t>   m_count      = { 0u };
-      std::unique_ptr<SharedMapping[]> m_shared;
+      SharedMapping           m_inlineShared;
+      std::unique_ptr<SharedMapping[]> m_keptShared;
 
     };
 
@@ -186,6 +212,7 @@ namespace dxvk::ddi {
     void   (APIENTRY *m_events)(void *shell, const BC250_DXVK_MEMORY_EVENT *events, UINT32 count) = nullptr;
 
     std::atomic<bool>       m_enabled = { false };
+    const std::atomic<uint64_t>* m_freeState = nullptr;
 
     // Order: registry, then report. The registry lock is taken at track and untrack (resource creation and
     // destruction) and by Report; the report lock while events are written.

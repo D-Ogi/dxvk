@@ -73,6 +73,17 @@ class_linkage_test = executable('amdgpu_wddm_dxvk_class_linkage_test',
 )
 test('ddi-class-linkage', class_linkage_test)
 
+# Host test of MemoryReporter::Slot offset-only fast path, epoch-guarded multi-slab
+# VkDeviceMemory cache invalidation, SetReporting/Report Dekker parity, and kept storages.
+memory_report_test = executable('amdgpu_wddm_dxvk_memory_report_test',
+    ['ddi_memory_report_test.cpp', 'ddi_memory_report.cpp'],
+  dependencies        : [ lib_gdi32, lib_dxgi, lib_advapi32, lib_shell32, lib_ole32, lib_uuid,
+                          cpp.find_library('psapi'), dxvk_dep, util_dep, dxbc_spirv_dep ],
+  include_directories : dxvk_include_path,
+  install             : false,
+)
+test('ddi-memory-report', memory_report_test)
+
 # Offline positive control: plays the UMD shell against the DLL on any Vulkan 1.3 GPU (engine_test.cpp).
 # It uses only the ABI header, never DXVK internals, so it also checks that the header stands alone.
 executable('amdgpu_wddm_dxvk_engine_test', 'engine_test.cpp',

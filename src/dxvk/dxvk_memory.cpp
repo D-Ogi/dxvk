@@ -338,7 +338,9 @@ namespace dxvk {
 
     if (unlikely(m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
       auto vk = m_allocator->device()->vkd();
+      m_allocator->beginMemoryFree();
       vk->vkFreeMemory(vk->device(), m_memory, nullptr);
+      m_allocator->endMemoryFree();
 
       if (unlikely(m_sparsePageTable))
         delete m_sparsePageTable;
@@ -1917,7 +1919,9 @@ namespace dxvk {
           DxvkDeviceMemory      memory) {
     auto vk = m_device->vkd();
     vk->vkDestroyBuffer(vk->device(), memory.buffer, nullptr);
+    beginMemoryFree();
     vk->vkFreeMemory(vk->device(), memory.memory, nullptr);
+    endMemoryFree();
 
     type.stats.memoryAllocated -= memory.size;
   }

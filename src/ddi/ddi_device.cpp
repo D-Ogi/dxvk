@@ -49,6 +49,7 @@ namespace dxvk::ddi {
     m_device     = static_cast<D3D11Device*>(device.ptr());
     m_context    = m_device->GetContext();
     m_dxvkDevice = m_device->GetDXVKDevice();
+    m_memoryReporter->SetMemoryFreeState(m_dxvkDevice->memoryFreeState());
 
     // The HUD a DXVK swap chain would draw (DXVK_HUD, else dxvk.hud). The system DXGI owns the swap chain
     // here, so SubmitForPresent draws it into the presented surface. The shell sets dxvk.hud through

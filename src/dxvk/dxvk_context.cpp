@@ -1735,10 +1735,29 @@ namespace dxvk {
   void DxvkContext::invalidateBuffer(
     const Rc<DxvkBuffer>&           buffer,
           Rc<DxvkResourceAllocation>&& slice) {
+    invalidateBuffer(buffer.ptr(), std::move(slice));
+  }
+
+
+  void DxvkContext::invalidateBuffer(
+          DxvkBuffer*               buffer,
+          Rc<DxvkResourceAllocation>&& slice) {
     Rc<DxvkResourceAllocation> prevAllocation = buffer->assignStorage(std::move(slice));
     m_cmd->track(std::move(prevAllocation));
 
-    buffer->resetTracking();
+    // Plain uniform buffers already tracked read-only in this command list keep
+    // their tracking ID so the next draw does not push a duplicate DxvkResourceRef
+    // into m_objectTracker; prevAllocation is tracked separately above.
+    if (unlikely(!buffer->isPlainUniformBuffer()
+              || buffer->hasGfxStores()
+              || !buffer->isTrackedReadOnly(m_trackingId)))
+      buffer->resetTracking();
+
+    // Fast early-out for plain uniform buffers, very common
+    if (likely(buffer->isPlainUniformBuffer())) {
+      m_descriptorState.dirtyBuffers(buffer->getShaderStages());
+      return;
+    }
 
     // We also need to update all bindings that the buffer
     // may be bound to either directly or through views.
@@ -1746,12 +1765,6 @@ namespace dxvk {
       ~(VK_BUFFER_USAGE_TRANSFER_DST_BIT |
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-
-    // Fast early-out for plain uniform buffers, very common
-    if (likely(usage == VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
-      m_descriptorState.dirtyBuffers(buffer->getShaderStages());
-      return;
-    }
 
     if (usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT))
       m_descriptorState.dirtyBuffers(buffer->getShaderStages());
@@ -10269,7 +10282,16 @@ namespace dxvk {
           }
         }
 
+        // Plain uniform buffers skip per-draw read barrier tracking in
+        // trackUniformBufferBinding; if a transfer write targets one that was
+        // already read in this command list, emit the WAR barrier here.
+        const bool plainUboWar = cmdBuffer == DxvkCmdBuffer::ExecBuffer
+          && (e.access & vk::AccessWriteMask)
+          && e.buffer->isPlainUniformBuffer()
+          && e.buffer->isTracked(m_trackingId, DxvkAccess::Write);
+
         if (unlikely(isSdma)
+         || unlikely(plainUboWar)
          || unlikely(e.stages & ~e.buffer->info().stages)
          || unlikely(e.access & ~e.buffer->info().access)) {
           srcStages |= isSdma ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : e.buffer->info().stages;

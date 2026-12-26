@@ -653,6 +653,15 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether the resource is already tracked read-only in this command list
+     * \param [in] trackingId Current tracking ID
+     * \returns \c true if tracked for read-only access in \p trackingId
+     */
+    bool isTrackedReadOnly(uint64_t trackingId) const {
+      return trackingId != 0u && m_trackId == (trackingId << 1u);
+    }
+
+    /**
      * \brief Resets tracking
      *
      * Marks the resource as unused in the current command list.

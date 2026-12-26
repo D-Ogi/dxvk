@@ -194,6 +194,14 @@ namespace dxvk {
     void trimMemory();
 
     /**
+     * \brief Returns pointer to the allocator's packed memory-free state
+     * \returns Pointer to packed atomic memory-free state
+     */
+    const std::atomic<uint64_t>* memoryFreeState() {
+      return m_objects.memoryManager().memoryFreeState();
+    }
+
+    /**
      * \brief Vulkan device functions
      * \returns Vulkan device functions
      */

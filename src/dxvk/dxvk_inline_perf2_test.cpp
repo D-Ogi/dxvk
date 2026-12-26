@@ -845,6 +845,163 @@ namespace {
     }
   }
 
+  // Minimal DxvkPagedResource subclass to test B1 tracking state transitions on host.
+  class TestPagedResource final : public DxvkPagedResource {
+  public:
+    explicit TestPagedResource(DxvkMemoryAllocator& allocator)
+    : DxvkPagedResource(allocator) { }
+
+    Rc<DxvkResourceAllocation> relocateStorage(DxvkAllocationModes) override {
+      return nullptr;
+    }
+
+    DxvkSparsePageTable* getSparsePageTable() override {
+      return nullptr;
+    }
+
+    void setDebugName(const char*) override { }
+
+    const char* getDebugName() const override {
+      return "TestPagedResource";
+    }
+  };
+
+  void testDiscardTrackingAndDirectInline() {
+    // --- B1: isTrackedReadOnly, GPU-write negative controls, plain UBO predicate & WAR check ---
+    {
+      // TestPagedResource only stores a pointer to allocator and never dereferences it
+      // unless registerResource/unregisterResource are called (not called by base ctor).
+      auto* dummyAlloc = reinterpret_cast<DxvkMemoryAllocator*>(uintptr_t(0x1000u));
+      TestPagedResource res(*dummyAlloc);
+
+      // Initial state (m_trackId == 0): never tracked read-only, even for trackingId == 0.
+      CHECK(!res.isTrackedReadOnly(0u));
+      CHECK(!res.isTrackedReadOnly(1u));
+      CHECK(!res.isTracked(1u, DxvkAccess::Read));
+      CHECK(!res.isTracked(1u, DxvkAccess::Write));
+
+      // First read in cmdlist 5 -> trackId returns true; second read returns false.
+      CHECK(res.trackId(5u, DxvkAccess::Read));
+      CHECK(!res.trackId(5u, DxvkAccess::Read));
+      CHECK(res.isTrackedReadOnly(5u));
+      CHECK(!res.isTrackedReadOnly(4u));
+      CHECK(!res.isTrackedReadOnly(6u));
+      CHECK(!res.isTracked(5u, DxvkAccess::Read));
+      CHECK(res.isTracked(5u, DxvkAccess::Write));
+
+      // Plain UBO discard fast path: when isTrackedReadOnly(5) is true and !hasGfxStores,
+      // skipping resetTracking preserves tracking in cmdlist 5 (no duplicate DxvkResourceRef)
+      // while cmdlist 6 still re-tracks on first use.
+      CHECK(!res.trackId(5u, DxvkAccess::Read));
+      CHECK(res.isTracked(5u, DxvkAccess::Write)); // WAR guard sees prior read in cmdlist 5!
+      CHECK(!res.isTracked(6u, DxvkAccess::Write));
+
+      // Negative control 1: GPU write in cmdlist 5 clears isTrackedReadOnly -> must resetTracking!
+      CHECK(res.trackId(5u, DxvkAccess::Write));
+      CHECK(!res.isTrackedReadOnly(5u));
+      CHECK(res.isTracked(5u, DxvkAccess::Read));
+      res.resetTracking();
+      CHECK(!res.isTrackedReadOnly(5u));
+      CHECK(!res.isTracked(5u, DxvkAccess::Write));
+
+      // Negative control 2: hasGfxStores() forces resetTracking even if read-only in cmdlist 6.
+      CHECK(res.trackId(6u, DxvkAccess::Read));
+      CHECK(res.isTrackedReadOnly(6u));
+      CHECK(!res.hasGfxStores());
+      CHECK(!res.trackGfxStores());
+      CHECK(res.hasGfxStores());
+
+      // Plain uniform buffer usage predicate parity (matches DxvkBuffer ctor).
+      auto isPlainUbo = [] (VkBufferCreateFlags flags, VkBufferUsageFlags usage) {
+        const VkBufferUsageFlags nonTransfer = usage &
+          ~(VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        return !flags && nonTransfer == VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+      };
+
+      const VkBufferUsageFlags cbBase = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+        | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+        | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+        | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+      CHECK(isPlainUbo(0u, cbBase));
+      CHECK(!isPlainUbo(0u, cbBase | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+      CHECK(!isPlainUbo(0u, cbBase | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT));
+      CHECK(!isPlainUbo(0u, cbBase | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT));
+      CHECK(!isPlainUbo(0u, cbBase | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT));
+      CHECK(!isPlainUbo(VK_BUFFER_CREATE_SPARSE_BINDING_BIT, cbBase));
+    }
+
+    // --- B3: DxvkResourceAllocation::initRef + DxvkCsThread::executeInlineDirect ordering ---
+    {
+      DxvkResourceAllocation a(nullptr, nullptr);
+      DxvkMemoryPerfTestAccess::initAllocation(&a, DxvkAllocationFlags(), 256u, 0u);
+      CHECK(DxvkMemoryPerfTestAccess::getUseCount(&a) == 0u);
+      a.initRef();
+      CHECK(DxvkMemoryPerfTestAccess::getUseCount(&a) == 1u);
+      CHECK(a.hasSingleReference());
+      a.incRef();
+      CHECK(DxvkMemoryPerfTestAccess::getUseCount(&a) == 2u);
+      a.decRef();
+      CHECK(DxvkMemoryPerfTestAccess::getUseCount(&a) == 1u);
+    }
+
+    {
+      DxvkCsThread cs(nullptr, true);
+      DxvkCsChunkPool pool;
+      std::vector<int> order;
+
+      // 1. Empty chunk -> direct inline execution runs immediately with zero chunk push.
+      DxvkCsChunkRef chunk(pool.allocChunk(DxvkCsChunkFlag::SingleUse), &pool);
+      CHECK(chunk->empty());
+      bool ranDirect = cs.executeInlineDirect([&] (DxvkContext*) {
+        order.push_back(1);
+      });
+      CHECK(ranDirect);
+      CHECK(chunk->empty());
+      CHECK(order.size() == 1u && order[0] == 1);
+
+      // 2. Non-empty chunk (draw queued before Map(WRITE_DISCARD)) -> MUST NOT bypass chunk!
+      chunk->push([&] (DxvkContext*) { order.push_back(2); });
+      CHECK(!chunk->empty());
+      if (!chunk->empty() || !cs.executeInlineDirect([&] (DxvkContext*) { order.push_back(3); })) {
+        chunk->push([&] (DxvkContext*) { order.push_back(3); });
+      }
+      // Prior draw (2) and discard (3) still queued in strict FIFO order.
+      CHECK(order.size() == 1u);
+      cs.dispatchChunkInPlace(chunk);
+      CHECK(order.size() == 3u && order[0] == 1 && order[1] == 2 && order[2] == 3);
+      CHECK(chunk && chunk->empty());
+
+      // 3. Re-entrant executeInlineDirect from inside an executing chunk must return false
+      //    so caller defers it behind the outer chunk rather than executing out-of-order.
+      chunk->push([&] (DxvkContext*) {
+        order.push_back(10);
+        bool nestedDirect = cs.executeInlineDirect([&] (DxvkContext*) {
+          order.push_back(999);
+        });
+        CHECK(!nestedDirect);
+        DxvkCsChunkRef deferred(pool.allocChunk(DxvkCsChunkFlag::SingleUse), &pool);
+        deferred->push([&] (DxvkContext*) { order.push_back(12); });
+        cs.dispatchChunk(std::move(deferred));
+        order.push_back(11);
+      });
+      cs.dispatchChunkInPlace(chunk);
+      CHECK(order.size() == 6u && order[3] == 10 && order[4] == 11 && order[5] == 12);
+
+      // 4. Exception safety in executeInlineDirect: non-DxvkError resets m_inlineBusy.
+      bool caught = false;
+      try {
+        cs.executeInlineDirect([&] (DxvkContext*) { throw 42; });
+      } catch (int v) {
+        caught = (v == 42);
+      }
+      CHECK(caught);
+      CHECK(cs.executeInlineDirect([&] (DxvkContext*) { order.push_back(20); }));
+      CHECK(order.back() == 20);
+    }
+  }
+
 }
 
 int main() {
@@ -853,6 +1010,7 @@ int main() {
   testLocalCacheFastPopAndOomBypass();
   testCoalescedSrvBindParity();
   testProbedRawBufferWriterAndBatching();
+  testDiscardTrackingAndDirectInline();
 
   if (g_failures) {
     std::fprintf(stderr, "dxvk_inline_perf2_test FAILED (%d failures)\n", g_failures);

@@ -295,8 +295,10 @@ namespace dxvk {
       if (likely(cache && m_canUseLocalCache
               && !m_allocator->isOomInjectionEnabled()
               && cache->matchesMemoryTypes(m_cacheMemoryTypes))) {
-        if (auto* allocation = cache->allocateFromPool(m_cachePoolIndex))
-          return allocation;
+        if (auto* allocation = cache->allocateFromPool(m_cachePoolIndex)) {
+          allocation->initRef();
+          return Rc<DxvkResourceAllocation>::unsafeCreate(allocation);
+        }
       }
 
       return allocateStorageSlow(cache);
@@ -401,6 +403,18 @@ namespace dxvk {
     DxvkSparsePageTable* getSparsePageTable();
 
     /**
+     * \brief Queries whether this buffer is a plain uniform buffer
+     *
+     * True when the buffer is non-imported, has no special creation flags, and
+     * only carries uniform-buffer plus transfer/BDA usage flags (no storage
+     * buffer, storage texel buffer, or transform-feedback write usage).
+     * \returns \c true for plain uniform buffers
+     */
+    bool isPlainUniformBuffer() const {
+      return m_isPlainUniformBuffer;
+    }
+
+    /**
      * \brief Allocates new backing storage with constraints
      *
      * \param [in] mode Allocation mode flags
@@ -437,6 +451,7 @@ namespace dxvk {
 
     bool                        m_stableAddress = false;
     bool                        m_canUseLocalCache = false;
+    bool                        m_isPlainUniformBuffer = false;
     uint32_t                    m_cacheMemoryTypes = 0u;
     uint32_t                    m_cachePoolIndex = 0u;
 

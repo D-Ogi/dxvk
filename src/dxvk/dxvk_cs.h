@@ -642,6 +642,45 @@ namespace dxvk {
     };
 
     /**
+     * \brief Executes a command directly on the calling thread in inline mode
+     *
+     * Avoids CS chunk serialization and refcount traffic when the caller's
+     * chunk is empty and no outer chunk is currently executing. Returns
+     * \c false if not running inline or if called re-entrantly so the caller
+     * can fall back to normal CS chunk recording.
+     * \param [in] fn Callable taking \c DxvkContext*
+     * \returns \c true if executed directly, \c false to fall back to chunk push
+     */
+    template<typename Fn>
+    bool executeInlineDirect(Fn&& fn) {
+      if (!m_inline)
+        return false;
+
+      InlineLock lock(*this);
+
+      if (unlikely(m_inlineBusy))
+        return false;
+
+      m_inlineBusy = true;
+
+      try {
+        fn(m_context.ptr());
+
+        if (unlikely(!m_inlineDeferred.empty()))
+          drainInlineDeferred();
+      } catch (const DxvkError& e) {
+        handleInlineError(DxvkCsQueue::Ordered, 0u, e);
+      } catch (...) {
+        advanceInlineCountersOnAbort(DxvkCsQueue::Ordered, 0u);
+        m_inlineBusy = false;
+        throw;
+      }
+
+      m_inlineBusy = false;
+      return true;
+    }
+
+    /**
      * \brief Dispatches a chunk, reusing its storage in-place when running inline
      *
      * In inline execution mode, executes the chunk synchronously on the

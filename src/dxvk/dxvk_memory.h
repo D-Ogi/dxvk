@@ -12,7 +12,11 @@
 #include "../util/util_time.h"
 
 namespace dxvk {
-  
+
+  namespace ddi {
+    struct MemoryReporterTestAccess;
+  }
+
   class DxvkMemoryAllocator;
   class DxvkSparsePageTable;
   class DxvkSharedAllocationCache;
@@ -624,6 +628,7 @@ namespace dxvk {
 
     friend struct DxvkMemoryChunk;
     friend struct DxvkMemoryPerfTestAccess;
+    friend struct ddi::MemoryReporterTestAccess;
     friend class DxvkLocalAllocationCache;
     friend class DxvkSharedAllocationCache;
   public:
@@ -640,6 +645,13 @@ namespace dxvk {
      */
     force_inline void incRef() {
       m_useCount.fetch_add(1u);
+    }
+
+    /**
+     * \brief Initializes reference count to 1 for a uniquely owned cached allocation
+     */
+    force_inline void initRef() {
+      m_useCount.store(1u, std::memory_order_relaxed);
     }
 
     /**
@@ -1703,6 +1715,31 @@ namespace dxvk {
     static bool canBatchRelease(
       const DxvkResourceAllocation*        allocation);
 
+    /**
+     * \brief Returns pointer to the packed memory-free state
+     *
+     * Low 32 bits hold the in-flight \c vkFreeMemory count; high 32 bits
+     * hold the monotonic completed-free epoch.
+     * \returns Pointer to packed atomic memory-free state
+     */
+    const std::atomic<uint64_t>* memoryFreeState() const {
+      return &m_memoryFreeState;
+    }
+
+    /**
+     * \brief Marks entry into a \c vkFreeMemory call
+     */
+    void beginMemoryFree() {
+      m_memoryFreeState.fetch_add(1ull, std::memory_order_acq_rel);
+    }
+
+    /**
+     * \brief Marks completion of a \c vkFreeMemory call and advances epoch
+     */
+    void endMemoryFree() {
+      m_memoryFreeState.fetch_add((1ull << 32u) - 1ull, std::memory_order_acq_rel);
+    }
+
   private:
 
     DxvkDevice* m_device;
@@ -1730,6 +1767,8 @@ namespace dxvk {
     DxvkResourceAllocationPool  m_allocationPool;
 
     uint64_t            m_nextCookie = 0u;
+
+    std::atomic<uint64_t> m_memoryFreeState = { 1ull << 32u };
 
     // bc250 (BD-373): protected by m_mutex
     DxvkOfferDedicatedStats m_offerDedicated = { };

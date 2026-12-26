@@ -243,15 +243,85 @@ namespace dxvk::ddi {
     if (storage == currentStorage)
       return;
 
+    // Fast path for non-retained resources (99.9% of dynamic constant/vertex
+    // buffers): no kept-storage scan, and when only the suballocation offset
+    // changes within the same (allocation, size, bytes, flags) we update the
+    // inline shared offset with a single atomic store, preserving Dekker order
+    // with Report() without running the full seqlock.
+    if (likely(!keeper)) {
+      if (likely(storage != nullptr)) {
+        DxvkResourceMemoryInfo info = storage->getMemoryInfo();
+
+        if (likely(info.memory != VK_NULL_HANDLE)) {
+          const auto* statePtr = record->reporter->m_freeState;
+          uint64_t state = statePtr ? statePtr->load(std::memory_order_acquire) : 0u;
+          uint64_t epoch = (state & 0xFFFFFFFFull) == 0u ? (state >> 32u) : 0u;
+          UINT64 bytes = 0u;
+          UINT64 allocation = ResolveMemoryHandle(info.memory, epoch, bytes);
+          UINT32 flags = record->renames ? BC250_DXVK_MEMORY_RENAMED : 0u;
+
+          if (likely(allocation != 0u
+                  && allocation == current.allocation
+                  && info.size == current.size
+                  && bytes == current.bytes
+                  && flags == current.flags)) {
+            UINT64 oldOffset = current.offset;
+            current.offset = info.offset;
+            currentStorage = storage;
+
+            m_inlineShared.offset.store(info.offset, std::memory_order_relaxed);
+            LightFence();
+
+            if (unlikely(record->reporter->m_enabled.load(std::memory_order_relaxed))
+             && oldOffset != info.offset) {
+              Mapping oldMapping = current;
+              oldMapping.offset = oldOffset;
+              record->reporter->Changed(*record, oldMapping, current);
+            }
+
+            return;
+          }
+
+          Mapping oldMapping = current;
+          if (allocation) {
+            current.allocation = allocation;
+            current.bytes      = bytes;
+            current.offset     = info.offset;
+            current.size       = info.size;
+            current.flags      = flags;
+          } else {
+            current = Mapping();
+          }
+
+          currentStorage = storage;
+          Publish();
+          record->reporter->Changed(*record, oldMapping, current);
+          return;
+        }
+      }
+
+      Mapping oldMapping = current;
+      memory = VK_NULL_HANDLE;
+      memoryAllocation = 0u;
+      memoryBytes = 0u;
+      current = Mapping();
+      currentStorage = storage;
+      Publish();
+      record->reporter->Changed(*record, oldMapping, current);
+      return;
+    }
+
     Instance old = { currentStorage, memory, current };
 
     // A kept storage that is mapped already gets no MAP: its instance stays as it is
     Mapping mapped = { };
     uint32_t found = keptCount;
 
-    for (uint32_t k = 0u; k < keptCount; k++) {
-      if (kept[k].storage == storage)
-        found = k;
+    if (unlikely(keptCount)) {
+      for (uint32_t k = 0u; k < keptCount; k++) {
+        if (kept[k].storage == storage)
+          found = k;
+      }
     }
 
     if (found < keptCount) {
@@ -271,7 +341,7 @@ namespace dxvk::ddi {
     // instances of a rename only while more than one is mapped. Any other retired storage gets UNMAP.
     Mapping unmapped = old.mapping;
 
-    if (old.mapping.allocation && keeper && keptCount < keptCapacity && keeper->retainsStorage(old.storage)) {
+    if (old.mapping.allocation && keptCount < keptCapacity && keeper->retainsStorage(old.storage)) {
       kept[keptCount++] = old;
       unmapped = Mapping();
     }
@@ -314,13 +384,17 @@ namespace dxvk::ddi {
     this->keeper = keeper;
     keptCapacity = keeper ? keeper->info().retainedStorages : 0u;
     kept = keptCapacity ? std::make_unique<Instance[]>(keptCapacity) : nullptr;
-    m_shared = std::make_unique<SharedMapping[]>(1u + keptCapacity);
+    m_keptShared = keptCapacity ? std::make_unique<SharedMapping[]>(keptCapacity) : nullptr;
   }
 
 
   void MemoryReporter::Slot::Attach(DxvkPagedResource* object, DxvkResourceAllocation* storage, bool renamed) {
     this->object = object;
     this->memory = VK_NULL_HANDLE;
+    this->memoryAllocation = 0u;
+    this->memoryBytes = 0u;
+    this->memoryCacheEpoch = 0u;
+    this->memoryCacheCount = 0u;
     this->keptCount = 0u;
 
     current = Resolve(storage, renamed);
@@ -340,10 +414,70 @@ namespace dxvk::ddi {
     memory = VK_NULL_HANDLE;
     memoryAllocation = 0u;
     memoryBytes = 0u;
+    memoryCacheEpoch = 0u;
+    memoryCacheCount = 0u;
     current = Mapping();
     currentStorage = nullptr;
     keptCount = 0u;
     Publish();
+  }
+
+
+  UINT64 MemoryReporter::Slot::ResolveMemoryHandle(
+          VkDeviceMemory            mem,
+          uint64_t                  epoch,
+          UINT64&                   outBytes) {
+    // The storage this change replaces is still alive here, so its memory object
+    // cannot have been freed and its handle cannot name other memory.
+    if (likely(mem == memory)) {
+      outBytes = memoryBytes;
+      return memoryAllocation;
+    }
+
+    // Check the 4-entry MRU cache when no vkFreeMemory is in flight and none
+    // has completed since the cached entries were resolved.
+    if (likely(epoch != 0u && epoch == memoryCacheEpoch)) {
+      for (uint32_t i = 0u; i < memoryCacheCount; i++) {
+        if (memoryCache[i].memory == mem) {
+          MemoryCacheEntry hit = memoryCache[i];
+          if (i > 0u) {
+            for (uint32_t j = i; j > 0u; j--)
+              memoryCache[j] = memoryCache[j - 1u];
+            memoryCache[0u] = hit;
+          }
+
+          memory           = hit.memory;
+          memoryAllocation = hit.allocation;
+          memoryBytes      = hit.bytes;
+          outBytes         = hit.bytes;
+          return hit.allocation;
+        }
+      }
+    } else {
+      memoryCacheCount = 0u;
+      memoryCacheEpoch = epoch;
+    }
+
+    UINT64 bytes = 0u;
+    UINT64 allocation = record->reporter->m_resolve(record->reporter->m_shell, mem, &bytes);
+    UINT64 validBytes = allocation ? bytes : 0u;
+
+    memory           = mem;
+    memoryAllocation = allocation;
+    memoryBytes      = validBytes;
+    outBytes         = validBytes;
+
+    if (epoch != 0u && allocation != 0u) {
+      uint32_t shiftEnd = std::min(memoryCacheCount, MemoryCacheSize - 1u);
+      for (uint32_t j = shiftEnd; j > 0u; j--)
+        memoryCache[j] = memoryCache[j - 1u];
+
+      memoryCache[0u] = { mem, allocation, validBytes };
+      if (memoryCacheCount < MemoryCacheSize)
+        memoryCacheCount += 1u;
+    }
+
+    return allocation;
   }
 
 
@@ -362,19 +496,12 @@ namespace dxvk::ddi {
       return result;
     }
 
-    // The storage this change replaces is still alive here, so its memory object cannot have been freed and
-    // its handle cannot name other memory: the answer for the same handle is the same.
-    if (info.memory != memory) {
-      UINT64 bytes = 0u;
-      UINT64 allocation = record->reporter->m_resolve(record->reporter->m_shell, info.memory, &bytes);
-
-      memory = info.memory;
-      memoryAllocation = allocation;
-      memoryBytes      = allocation ? bytes : 0u;
-    }
-
-    result.allocation = memoryAllocation;
-    result.bytes      = memoryBytes;
+    const auto* statePtr = record->reporter->m_freeState;
+    uint64_t state = statePtr ? statePtr->load(std::memory_order_acquire) : 0u;
+    uint64_t epoch = (state & 0xFFFFFFFFull) == 0u ? (state >> 32u) : 0u;
+    UINT64 bytes = 0u;
+    result.allocation = ResolveMemoryHandle(info.memory, epoch, bytes);
+    result.bytes      = bytes;
 
     if (!result.allocation)
       return Mapping();
@@ -399,7 +526,7 @@ namespace dxvk::ddi {
 
     for (uint32_t i = 0u; i < count; i++) {
       const Mapping& mapping = i ? kept[i - 1u].mapping : current;
-      SharedMapping& shared = m_shared[i];
+      SharedMapping& shared = i ? m_keptShared[i - 1u] : m_inlineShared;
 
       shared.allocation.store(mapping.allocation, std::memory_order_relaxed);
       shared.offset.store(mapping.offset, std::memory_order_relaxed);
@@ -427,7 +554,7 @@ namespace dxvk::ddi {
       count = std::min(m_count.load(std::memory_order_relaxed), MaxMappings);
 
       for (uint32_t i = 0u; i < count; i++) {
-        const SharedMapping& shared = m_shared[i];
+        const SharedMapping& shared = i ? m_keptShared[i - 1u] : m_inlineShared;
 
         mappings[i].allocation = shared.allocation.load(std::memory_order_relaxed);
         mappings[i].offset     = shared.offset.load(std::memory_order_relaxed);
