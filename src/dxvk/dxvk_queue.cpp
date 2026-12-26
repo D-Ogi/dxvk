@@ -217,6 +217,8 @@ namespace dxvk {
 
   void DxvkSubmissionQueue::submitInline(
           DxvkSubmitEntry&&   entry) {
+    bool isPresent = entry.present.presenter != nullptr;
+
     // Keep the same bound on command lists in flight as the threaded
     // path, retiring the oldest ones on this thread if necessary.
     while (true) {
@@ -232,16 +234,46 @@ namespace dxvk {
 
     VkResult status = executeEntry(entry);
 
+    size_t queued = 0u;
+    bool runTimedTasks = isPresent;
+
     if (forwardEntry(entry, status)) {
       std::lock_guard<dxvk::mutex> lock(m_mutex);
       m_finishQueue.push(std::move(entry));
+      queued = m_finishQueue.size();
+
+      // Defer allocator timed tasks out of every mid-frame flush:
+      // frame boundaries call notifyFrameEnd(), while this periodic
+      // fallback covers compute-only or headless workloads that never
+      // end a frame through present or EndFrameAndFlush.
+      if ((++m_inlineSubmitCount & 31u) == 0u)
+        runTimedTasks = true;
     } else if (status != VK_ERROR_DEVICE_LOST) {
       m_device->waitForIdle();
     }
 
+    if (runTimedTasks)
+      m_device->m_objects.memoryManager().performTimedTasks();
+
+    // Retire completed older submissions. Skip polling when the only
+    // entry in flight is the non-present submission just dispatched.
+    if (queued > 1u || isPresent) {
+      while (finishInline(false))
+        continue;
+    }
+  }
+
+
+  void DxvkSubmissionQueue::notifyFrameEnd() {
+    if (!m_inline)
+      return;
+
+    { std::lock_guard<dxvk::mutex> lock(m_mutex);
+      m_inlineSubmitCount = 0u;
+    }
+
     m_device->m_objects.memoryManager().performTimedTasks();
 
-    // Retire whatever the GPU has already completed
     while (finishInline(false))
       continue;
   }
@@ -262,16 +294,32 @@ namespace dxvk {
       if (!wait && front.submit.cmdList != nullptr && m_lastError.load() != VK_ERROR_DEVICE_LOST) {
         auto vk = m_device->vkd();
 
-        uint64_t graphics = 0u;
-        uint64_t transfer = 0u;
+        if (front.timelines.graphics > m_inlineObservedGraphics) {
+          uint64_t graphics = 0u;
 
-        // Leave errors to a waiting call, which reports them
-        if (vk->vkGetSemaphoreCounterValue(vk->device(), m_semaphores.graphics, &graphics)
-         || vk->vkGetSemaphoreCounterValue(vk->device(), m_semaphores.transfer, &transfer))
-          return false;
+          // Leave errors to a waiting call, which reports them
+          if (vk->vkGetSemaphoreCounterValue(vk->device(), m_semaphores.graphics, &graphics))
+            return false;
 
-        if (graphics < front.timelines.graphics || transfer < front.timelines.transfer)
-          return false;
+          if (graphics > m_inlineObservedGraphics)
+            m_inlineObservedGraphics = graphics;
+
+          if (m_inlineObservedGraphics < front.timelines.graphics)
+            return false;
+        }
+
+        if (front.timelines.transfer > m_inlineObservedTransfer) {
+          uint64_t transfer = 0u;
+
+          if (vk->vkGetSemaphoreCounterValue(vk->device(), m_semaphores.transfer, &transfer))
+            return false;
+
+          if (transfer > m_inlineObservedTransfer)
+            m_inlineObservedTransfer = transfer;
+
+          if (m_inlineObservedTransfer < front.timelines.transfer)
+            return false;
+        }
       }
 
       entry = std::move(front);
@@ -404,6 +452,13 @@ namespace dxvk {
       entry.submit.cmdList->notifyObjects();
 
     { std::unique_lock<dxvk::mutex> lock(m_mutex);
+      if (m_inline && entry.submit.cmdList != nullptr) {
+        if (entry.timelines.graphics > m_inlineObservedGraphics)
+          m_inlineObservedGraphics = entry.timelines.graphics;
+        if (entry.timelines.transfer > m_inlineObservedTransfer)
+          m_inlineObservedTransfer = entry.timelines.transfer;
+      }
+
       m_finishQueue.pop();
       m_finishCond.notify_all();
     }

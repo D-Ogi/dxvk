@@ -160,6 +160,14 @@ namespace dxvk {
     bool finishInline(bool wait);
 
     /**
+     * \brief Performs end-of-frame maintenance in inline mode
+     *
+     * Runs allocator timed tasks and retires completed submissions
+     * at frame boundaries instead of on every mid-frame flush.
+     */
+    void notifyFrameEnd();
+
+    /**
      * \brief Waits for all submissions to complete
      */
     void waitForIdle();
@@ -221,6 +229,10 @@ namespace dxvk {
     sync::Fence                 m_submitTimeline;
 
     uint64_t                    m_submissionTimeout = 5'000'000'000ull;
+
+    uint64_t                    m_inlineObservedGraphics = 0ull;
+    uint64_t                    m_inlineObservedTransfer = 0ull;
+    uint32_t                    m_inlineSubmitCount = 0u;
 
     void submitCmdLists();
 

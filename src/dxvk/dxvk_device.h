@@ -859,6 +859,14 @@ namespace dxvk {
     void retireCompletedSubmissions();
 
     /**
+     * \brief Performs end-of-frame submission queue maintenance
+     *
+     * In inline execution mode, runs allocator timed tasks and
+     * retires completed submissions once per frame boundary.
+     */
+    void notifyFrameEnd();
+
+    /**
      * \brief Waits until the device becomes idle
      * 
      * Waits for the GPU to complete the execution of all

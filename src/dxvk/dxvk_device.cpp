@@ -690,6 +690,11 @@ namespace dxvk {
   }
 
 
+  void DxvkDevice::notifyFrameEnd() {
+    m_submissionQueue.notifyFrameEnd();
+  }
+
+
   void DxvkDevice::waitForResource(const DxvkPagedResource& resource, DxvkAccess access) {
     if (resource.isInUse(access)) {
       auto t0 = dxvk::high_resolution_clock::now();
