@@ -216,10 +216,14 @@ namespace dxvk {
 
   private:
 
+    static constexpr uint32_t InlinePinnedBufferCount = 4u;
+
     DxvkCsThread            m_csThread;
     uint64_t                m_csSeqNum = 0ull;
     uint32_t                m_directInlineCmdCount = 0u;
     DxvkCsChunkRef          m_spareChunk;
+    std::array<Rc<DxvkBuffer>, InlinePinnedBufferCount> m_inlinePinnedBuffers;
+    uint32_t                m_inlinePinnedBufferCount = 0u;
 
     const std::atomic<bool>* m_initHasPending = nullptr;
 
@@ -247,6 +251,10 @@ namespace dxvk {
     std::string             m_flushReason;
 
     bool                    m_hasPendingUnresolvedPass = false;
+
+    bool TryEmitInlineInvalidateBuffer(
+            D3D11Buffer*                pResource,
+            Rc<DxvkResourceAllocation>& bufferSlice);
 
     HRESULT MapBuffer(
             D3D11Buffer*                pResource,

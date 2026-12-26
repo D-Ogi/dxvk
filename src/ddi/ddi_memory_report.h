@@ -178,6 +178,12 @@ namespace dxvk::ddi {
 
     private:
 
+      no_inline void storageChangedSlow(DxvkResourceAllocation* storage);
+
+      no_inline void storageChangedKeeper(DxvkResourceAllocation* storage);
+
+      no_inline void emitOffsetChanged(UINT64 oldOffset);
+
       UINT64 ResolveMemoryHandle(VkDeviceMemory mem, uint64_t epoch, UINT64& outBytes);
 
       Mapping Resolve(DxvkResourceAllocation* storage, bool renamed);

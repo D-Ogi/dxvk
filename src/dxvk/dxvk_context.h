@@ -1611,6 +1611,11 @@ namespace dxvk {
             uint32_t              count,
       const T*                    draws);
 
+    template<bool Indexed, typename T>
+    no_inline void drawMultiGeneric(
+            uint32_t              count,
+      const T*                    draws);
+
     template<bool Indexed>
     void drawIndirectGeneric(
             VkDeviceSize          offset,
@@ -2308,7 +2313,7 @@ namespace dxvk {
             VkDeviceSize                size);
 
     template<bool AlwaysTrack>
-    force_inline void trackUniformBufferBinding(const DxvkShaderDescriptor& binding, const DxvkBufferSlice& slice) {
+    no_inline void trackUniformBufferBindingSlow(const DxvkShaderDescriptor& binding, const DxvkBufferSlice& slice) {
       if ((AlwaysTrack && unlikely(!slice.buffer()->isPlainUniformBuffer()))
        || unlikely(slice.buffer()->hasGfxStores())) {
         accessBuffer(DxvkCmdBuffer::ExecBuffer, slice,
@@ -2318,8 +2323,28 @@ namespace dxvk {
       m_cmd->track(slice.buffer(), DxvkAccess::Read);
     }
 
+    template<bool AlwaysTrack>
+    force_inline void trackUniformBufferBinding(
+      const DxvkShaderDescriptor& binding,
+      const DxvkBufferSlice&      slice,
+            uint64_t              trackingId) {
+      const DxvkBuffer* buffer = slice.buffer().ptr();
+
+      if (likely(buffer->isPlainUniformBuffer()
+              && !buffer->hasGfxStores()
+              && buffer->isTracked(trackingId, DxvkAccess::Write)))
+        return;
+
+      trackUniformBufferBindingSlow<AlwaysTrack>(binding, slice);
+    }
+
+    template<bool AlwaysTrack>
+    force_inline void trackUniformBufferBinding(const DxvkShaderDescriptor& binding, const DxvkBufferSlice& slice) {
+      trackUniformBufferBinding<AlwaysTrack>(binding, slice, m_trackingId);
+    }
+
     template<bool AlwaysTrack, bool IsWritable>
-    force_inline void trackBufferViewBinding(const DxvkShaderDescriptor& binding, DxvkBufferView& view) {
+    no_inline void trackBufferViewBindingSlow(const DxvkShaderDescriptor& binding, DxvkBufferView& view) {
       DxvkAccessOp accessOp = IsWritable ? binding.getAccessOp() : DxvkAccessOp::None;
 
       if (AlwaysTrack || unlikely(view.buffer()->hasGfxStores())) {
@@ -2333,7 +2358,28 @@ namespace dxvk {
     }
 
     template<bool AlwaysTrack, bool IsWritable>
-    force_inline void trackImageViewBinding(const DxvkShaderDescriptor& binding, DxvkImageView& view) {
+    force_inline void trackBufferViewBinding(
+      const DxvkShaderDescriptor& binding,
+            DxvkBufferView&       view,
+            uint64_t              trackingId) {
+      if constexpr (!AlwaysTrack && !IsWritable) {
+        const DxvkBuffer* buffer = view.buffer();
+
+        if (likely(!buffer->hasGfxStores()
+                && buffer->isTracked(trackingId, DxvkAccess::Write)))
+          return;
+      }
+
+      trackBufferViewBindingSlow<AlwaysTrack, IsWritable>(binding, view);
+    }
+
+    template<bool AlwaysTrack, bool IsWritable>
+    force_inline void trackBufferViewBinding(const DxvkShaderDescriptor& binding, DxvkBufferView& view) {
+      trackBufferViewBinding<AlwaysTrack, IsWritable>(binding, view, m_trackingId);
+    }
+
+    template<bool AlwaysTrack, bool IsWritable>
+    no_inline void trackImageViewBindingSlow(const DxvkShaderDescriptor& binding, DxvkImageView& view) {
       DxvkAccessOp accessOp = IsWritable ? binding.getAccessOp() : DxvkAccessOp::None;
 
       if (AlwaysTrack || unlikely(view.hasGfxStores())) {
@@ -2344,6 +2390,25 @@ namespace dxvk {
       DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask)
         ? DxvkAccess::Write : DxvkAccess::Read;
       m_cmd->track(view.image(), access);
+    }
+
+    template<bool AlwaysTrack, bool IsWritable>
+    force_inline void trackImageViewBinding(
+      const DxvkShaderDescriptor& binding,
+            DxvkImageView&        view,
+            uint64_t              trackingId) {
+      if constexpr (!AlwaysTrack && !IsWritable) {
+        if (likely(!view.hasGfxStores()
+                && view.image()->isTracked(trackingId, DxvkAccess::Write)))
+          return;
+      }
+
+      trackImageViewBindingSlow<AlwaysTrack, IsWritable>(binding, view);
+    }
+
+    template<bool AlwaysTrack, bool IsWritable>
+    force_inline void trackImageViewBinding(const DxvkShaderDescriptor& binding, DxvkImageView& view) {
+      trackImageViewBinding<AlwaysTrack, IsWritable>(binding, view, m_trackingId);
     }
 
     void beginFrameCapture();

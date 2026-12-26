@@ -130,7 +130,7 @@ namespace dxvk {
             uint32_t                  bufferCount) {
       auto* block = getBlock();
 
-      if (block->descriptorCount + descriptorCount > DescriptorCount || block->rangeCount == RangeCount)
+      if (unlikely(block->descriptorCount + descriptorCount > DescriptorCount || block->rangeCount == RangeCount))
         block = flushBlock();
 
       DxvkDescriptorCopy result = { };

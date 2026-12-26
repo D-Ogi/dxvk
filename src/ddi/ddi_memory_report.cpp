@@ -240,77 +240,118 @@ namespace dxvk::ddi {
   void MemoryReporter::Slot::storageChanged(
           DxvkPagedResource&        resource,
           DxvkResourceAllocation*   storage) {
-    if (storage == currentStorage)
+    if (unlikely(storage == currentStorage))
       return;
 
-    // Fast path for non-retained resources (99.9% of dynamic constant/vertex
-    // buffers): no kept-storage scan, and when only the suballocation offset
-    // changes within the same (allocation, size, bytes, flags) we update the
-    // inline shared offset with a single atomic store, preserving Dekker order
-    // with Report() without running the full seqlock.
-    if (likely(!keeper)) {
-      if (likely(storage != nullptr)) {
-        DxvkResourceMemoryInfo info = storage->getMemoryInfo();
-
-        if (likely(info.memory != VK_NULL_HANDLE)) {
-          const auto* statePtr = record->reporter->m_freeState;
-          uint64_t state = statePtr ? statePtr->load(std::memory_order_acquire) : 0u;
-          uint64_t epoch = (state & 0xFFFFFFFFull) == 0u ? (state >> 32u) : 0u;
-          UINT64 bytes = 0u;
-          UINT64 allocation = ResolveMemoryHandle(info.memory, epoch, bytes);
-          UINT32 flags = record->renames ? BC250_DXVK_MEMORY_RENAMED : 0u;
-
-          if (likely(allocation != 0u
-                  && allocation == current.allocation
-                  && info.size == current.size
-                  && bytes == current.bytes
-                  && flags == current.flags)) {
-            UINT64 oldOffset = current.offset;
-            current.offset = info.offset;
-            currentStorage = storage;
-
-            m_inlineShared.offset.store(info.offset, std::memory_order_relaxed);
-            LightFence();
-
-            if (unlikely(record->reporter->m_enabled.load(std::memory_order_relaxed))
-             && oldOffset != info.offset) {
-              Mapping oldMapping = current;
-              oldMapping.offset = oldOffset;
-              record->reporter->Changed(*record, oldMapping, current);
-            }
-
-            return;
-          }
-
-          Mapping oldMapping = current;
-          if (allocation) {
-            current.allocation = allocation;
-            current.bytes      = bytes;
-            current.offset     = info.offset;
-            current.size       = info.size;
-            current.flags      = flags;
-          } else {
-            current = Mapping();
-          }
-
-          currentStorage = storage;
-          Publish();
-          record->reporter->Changed(*record, oldMapping, current);
-          return;
-        }
-      }
-
-      Mapping oldMapping = current;
-      memory = VK_NULL_HANDLE;
-      memoryAllocation = 0u;
-      memoryBytes = 0u;
-      current = Mapping();
-      currentStorage = storage;
-      Publish();
-      record->reporter->Changed(*record, oldMapping, current);
+    if (unlikely(keeper != nullptr)) {
+      storageChangedKeeper(storage);
       return;
     }
 
+    // Fast path for non-retained resources (99.9% of dynamic constant/vertex
+    // buffers) rotating suballocations within the same live VkDeviceMemory slab:
+    // the caller holds currentStorage alive across storageChanged, so matching
+    // this->memory proves the same live VkDeviceMemory without loading m_freeState.
+    // Outlining keeper/slow/event paths keeps this fast path free of XMM spills.
+    if (likely(storage != nullptr)) {
+      DxvkResourceMemoryInfo info = storage->getMemoryInfo();
+
+      if (likely(info.memory == memory && info.memory != VK_NULL_HANDLE)) {
+        UINT32 flags = record->renames ? BC250_DXVK_MEMORY_RENAMED : 0u;
+
+        if (likely(memoryAllocation != 0u
+                && memoryAllocation == current.allocation
+                && info.size == current.size
+                && memoryBytes == current.bytes
+                && flags == current.flags)) {
+          UINT64 oldOffset = current.offset;
+          current.offset = info.offset;
+          currentStorage = storage;
+
+          m_inlineShared.offset.store(info.offset, std::memory_order_relaxed);
+          LightFence();
+
+          if (unlikely(record->reporter->m_enabled.load(std::memory_order_relaxed))
+           && oldOffset != info.offset)
+            emitOffsetChanged(oldOffset);
+
+          return;
+        }
+      }
+    }
+
+    storageChangedSlow(storage);
+  }
+
+
+  no_inline void MemoryReporter::Slot::emitOffsetChanged(UINT64 oldOffset) {
+    Mapping oldMapping = current;
+    oldMapping.offset = oldOffset;
+    record->reporter->Changed(*record, oldMapping, current);
+  }
+
+
+  no_inline void MemoryReporter::Slot::storageChangedSlow(DxvkResourceAllocation* storage) {
+    if (likely(storage != nullptr)) {
+      DxvkResourceMemoryInfo info = storage->getMemoryInfo();
+
+      if (likely(info.memory != VK_NULL_HANDLE)) {
+        const auto* statePtr = record->reporter->m_freeState;
+        uint64_t state = statePtr ? statePtr->load(std::memory_order_acquire) : 0u;
+        uint64_t epoch = (state & 0xFFFFFFFFull) == 0u ? (state >> 32u) : 0u;
+        UINT64 bytes = 0u;
+        UINT64 allocation = ResolveMemoryHandle(info.memory, epoch, bytes);
+        UINT32 flags = record->renames ? BC250_DXVK_MEMORY_RENAMED : 0u;
+
+        if (allocation != 0u
+         && allocation == current.allocation
+         && info.size == current.size
+         && bytes == current.bytes
+         && flags == current.flags) {
+          UINT64 oldOffset = current.offset;
+          current.offset = info.offset;
+          currentStorage = storage;
+
+          m_inlineShared.offset.store(info.offset, std::memory_order_relaxed);
+          LightFence();
+
+          if (unlikely(record->reporter->m_enabled.load(std::memory_order_relaxed))
+           && oldOffset != info.offset)
+            emitOffsetChanged(oldOffset);
+
+          return;
+        }
+
+        Mapping oldMapping = current;
+        if (allocation) {
+          current.allocation = allocation;
+          current.bytes      = bytes;
+          current.offset     = info.offset;
+          current.size       = info.size;
+          current.flags      = flags;
+        } else {
+          current = Mapping();
+        }
+
+        currentStorage = storage;
+        Publish();
+        record->reporter->Changed(*record, oldMapping, current);
+        return;
+      }
+    }
+
+    Mapping oldMapping = current;
+    memory = VK_NULL_HANDLE;
+    memoryAllocation = 0u;
+    memoryBytes = 0u;
+    current = Mapping();
+    currentStorage = storage;
+    Publish();
+    record->reporter->Changed(*record, oldMapping, current);
+  }
+
+
+  no_inline void MemoryReporter::Slot::storageChangedKeeper(DxvkResourceAllocation* storage) {
     Instance old = { currentStorage, memory, current };
 
     // A kept storage that is mapped already gets no MAP: its instance stays as it is

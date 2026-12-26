@@ -7526,6 +7526,81 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- Wave 4B-1: multi-draw batching (count == 1 vs count > 1) and chunk-pinned Map(DISCARD) lifetime ----
+  {
+    D3D11_BUFFER_DESC cbDesc = { };
+    cbDesc.ByteWidth      = 64u;
+    cbDesc.Usage          = D3D11_USAGE_DYNAMIC;
+    cbDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    // Create 6 dynamic CBs (> InlinePinnedBufferCount = 4) to exercise both
+    // the chunk-pinned fast path and its overflow fallback in one CS chunk,
+    // plus Release()-before-Flush() lifetime safety on pinned CBs.
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cbs[6];
+    bool allCreated = true;
+    for (UINT i = 0u; i < 6u; i++) {
+      if (FAILED(d3d->CreateBuffer(&cbDesc, nullptr, &cbs[i])))
+        allCreated = false;
+    }
+
+    Check(allCreated, "Wave 4B-1: create 6 dynamic constant buffers");
+    if (allCreated) {
+      ID3D11RenderTargetView* rtvs[] = { rtv.Get() };
+      UINT offset0 = 0u;
+      D3D11_VIEWPORT vpW = { 0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f };
+      ctx->OMSetRenderTargets(1u, rtvs, nullptr);
+      ctx->RSSetViewports(1u, &vpW);
+      ctx->IASetInputLayout(layout.Get());
+      ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      ID3D11Buffer* vbRaw = vb.Get();
+      ctx->IASetVertexBuffers(0u, 1u, &vbRaw, &stride, &offset0);
+      ctx->VSSetShader(vs.Get(), nullptr, 0u);
+      ctx->PSSetShader(ps.Get(), nullptr, 0u);
+
+      // Single draw (count == 1) leaves m_csChunk non-empty, followed by 6 consecutive
+      // identical-state draws batched into DxvkContext::drawMultiGeneric (count > 1).
+      ctx->Draw(3u, 0u);
+      for (UINT d = 0u; d < 6u; d++)
+        ctx->Draw(3u, 0u);
+
+      // Interleave Map(WRITE_DISCARD) across all 6 CBs (repeat CB 0 twice for pin hit,
+      // overflow pin table at CB 4 & 5) while m_csChunk is non-empty.
+      bool allMapped = true;
+      for (UINT i = 0u; i < 6u; i++) {
+        D3D11_MAPPED_SUBRESOURCE m = { };
+        if (FAILED(ctx->Map(cbs[i].Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m)))
+          allMapped = false;
+        else {
+          std::memset(m.pData, int(i + 1u), 64u);
+          ctx->Unmap(cbs[i].Get(), 0u);
+        }
+        ID3D11Buffer* cbRaw = cbs[i].Get();
+        ctx->VSSetConstantBuffers(0u, 1u, &cbRaw);
+        ctx->Draw(3u, 0u);
+      }
+
+      // Repeat Map(WRITE_DISCARD) on pinned CB 0..2 and immediately Release() them
+      // BEFORE Flush() to prove chunk-pinned DxvkBuffer lifetimes survive Release().
+      ID3D11Buffer* nullCb = nullptr;
+      ctx->VSSetConstantBuffers(0u, 1u, &nullCb);
+      for (UINT i = 0u; i < 3u; i++) {
+        D3D11_MAPPED_SUBRESOURCE m = { };
+        if (FAILED(ctx->Map(cbs[i].Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m)))
+          allMapped = false;
+        else {
+          std::memset(m.pData, 0x5A, 64u);
+          ctx->Unmap(cbs[i].Get(), 0u);
+        }
+        cbs[i].Reset();
+      }
+
+      ctx->Flush();
+      Check(allMapped && d3d->GetDeviceRemovedReason() == S_OK,
+        "Wave 4B-1: drawMultiGeneric + chunk-pinned Map(DISCARD) overflow + Release-before-Flush");
+    }
+  }
+
   if (bench)
     RunBench(engine, d3d.Get(), ctx.Get(), rt.Get(), rtv.Get(), layout.Get(), vb.Get(), stride, W);
 

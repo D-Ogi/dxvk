@@ -330,6 +330,26 @@ namespace {
     CHECK(shell.events[1].Offset == 768u);
     CHECK(shell.events[1].Flags == BC250_DXVK_MEMORY_RENAMED);
 
+    // 6. Null-storage transition (storageChangedSlow null branch) + recovery to valid storage.
+    shell.events.clear();
+    slot->storageChanged(*obj, nullptr);
+    CHECK(MemoryReporterTestAccess::readSlot(*slot, out) == 1u);
+    CHECK(out[0].allocation == 0u);
+    CHECK(shell.events.size() == 1u);
+    CHECK(shell.events[0].Kind == BC250_DXVK_MEMORY_EVENT_UNMAP);
+    CHECK(shell.events[0].Allocation == 0xBEEFu);
+    CHECK(shell.events[0].Offset == 1280u);
+
+    shell.events.clear();
+    slot->storageChanged(*obj, &recycledM0);
+    CHECK(MemoryReporterTestAccess::readSlot(*slot, out) == 1u);
+    CHECK(out[0].allocation == 0xBEEFu);
+    CHECK(out[0].offset == 768u);
+    CHECK(shell.events.size() == 1u);
+    CHECK(shell.events[0].Kind == BC250_DXVK_MEMORY_EVENT_MAP);
+    CHECK(shell.events[0].Allocation == 0xBEEFu);
+    CHECK(shell.events[0].Offset == 768u);
+
     MemoryReporterTestAccess::clearRecords(reporter);
   }
 

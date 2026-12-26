@@ -2023,8 +2023,8 @@ namespace dxvk {
   void DxvkContext::drawGeneric(
           uint32_t                  count,
     const T*                        draws) {
-    if (this->commitGraphicsState<Indexed, false>()) {
-      if (count == 1u) {
+    if (likely((this->commitGraphicsState<Indexed, false>()))) {
+      if (likely(count == 1u)) {
         // Most common case, just emit a single draw
         if constexpr (Indexed) {
           m_cmd->cmdDrawIndexed(draws->indexCount, draws->instanceCount,
@@ -2035,101 +2035,111 @@ namespace dxvk {
         }
 
         m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, 1u);
-      } else if (unlikely(needsDrawBarriers())) {
-        // If the current pipeline has storage resource hazards,
-        // unroll draws and insert a barrier after each one.
-        for (uint32_t i = 0; i < count; i++) {
-          if (i)
-            this->commitGraphicsState<Indexed, false>();
+      } else {
+        drawMultiGeneric<Indexed>(count, draws);
+      }
+    }
+  }
 
-          if constexpr (Indexed) {
-            m_cmd->cmdDrawIndexed(draws[i].indexCount, draws[i].instanceCount,
-              draws[i].firstIndex, draws[i].vertexOffset, draws[i].firstInstance);
-          } else {
-            m_cmd->cmdDraw(draws[i].vertexCount, draws[i].instanceCount,
-              draws[i].firstVertex, draws[i].firstInstance);
-          }
+
+  template<bool Indexed, typename T>
+  no_inline void DxvkContext::drawMultiGeneric(
+          uint32_t                  count,
+    const T*                        draws) {
+    if (unlikely(needsDrawBarriers())) {
+      // If the current pipeline has storage resource hazards,
+      // unroll draws and insert a barrier after each one.
+      for (uint32_t i = 0; i < count; i++) {
+        if (i)
+          this->commitGraphicsState<Indexed, false>();
+
+        if constexpr (Indexed) {
+          m_cmd->cmdDrawIndexed(draws[i].indexCount, draws[i].instanceCount,
+            draws[i].firstIndex, draws[i].vertexOffset, draws[i].firstInstance);
+        } else {
+          m_cmd->cmdDraw(draws[i].vertexCount, draws[i].instanceCount,
+            draws[i].firstVertex, draws[i].firstInstance);
+        }
+      }
+
+      m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, count);
+    } else {
+      using MultiDrawInfo = std::conditional_t<Indexed,
+        VkMultiDrawIndexedInfoEXT, VkMultiDrawInfoEXT>;
+
+      // Intentially don't initialize this; we'll probably not use
+      // the full batch size anyway, so doing so would be wasteful.
+      std::array<MultiDrawInfo, DirectMultiDrawBatchSize> batch;
+
+      uint32_t instanceCount = 0u;
+      uint32_t instanceIndex = 0u;
+
+      uint32_t batchSize = 0u;
+
+      for (uint32_t i = 0; i < count; i++) {
+        if (!batchSize) {
+          instanceCount = draws[i].instanceCount;
+          instanceIndex = draws[i].firstInstance;
         }
 
-        m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, count);
-      } else {
-        using MultiDrawInfo = std::conditional_t<Indexed,
-          VkMultiDrawIndexedInfoEXT, VkMultiDrawInfoEXT>;
+        if constexpr (Indexed) {
+          auto& drawInfo = batch[batchSize++];
+          drawInfo.firstIndex = draws[i].firstIndex;
+          drawInfo.indexCount = draws[i].indexCount;
+          drawInfo.vertexOffset = draws[i].vertexOffset;
+        } else {
+          auto& drawInfo = batch[batchSize++];
+          drawInfo.firstVertex = draws[i].firstVertex;
+          drawInfo.vertexCount = draws[i].vertexCount;
+        }
 
-        // Intentially don't initialize this; we'll probably not use
-        // the full batch size anyway, so doing so would be wasteful.
-        std::array<MultiDrawInfo, DirectMultiDrawBatchSize> batch;
+        bool emitDraw = i + 1u == count || batchSize == DirectMultiDrawBatchSize;
 
-        uint32_t instanceCount = 0u;
-        uint32_t instanceIndex = 0u;
+        if (!emitDraw) {
+          const auto& next = draws[i + 1u];
 
-        uint32_t batchSize = 0u;
+          emitDraw = instanceCount != next.instanceCount
+                  || instanceIndex != next.firstInstance;
+        }
 
-        for (uint32_t i = 0; i < count; i++) {
-          if (!batchSize) {
-            instanceCount = draws[i].instanceCount;
-            instanceIndex = draws[i].firstInstance;
-          }
-
-          if constexpr (Indexed) {
-            auto& drawInfo = batch[batchSize++];
-            drawInfo.firstIndex = draws[i].firstIndex;
-            drawInfo.indexCount = draws[i].indexCount;
-            drawInfo.vertexOffset = draws[i].vertexOffset;
-          } else {
-            auto& drawInfo = batch[batchSize++];
-            drawInfo.firstVertex = draws[i].firstVertex;
-            drawInfo.vertexCount = draws[i].vertexCount;
-          }
-
-          bool emitDraw = i + 1u == count || batchSize == DirectMultiDrawBatchSize;
-
-          if (!emitDraw) {
-            const auto& next = draws[i + 1u];
-
-            emitDraw = instanceCount != next.instanceCount
-                    || instanceIndex != next.firstInstance;
-          }
-
-          if (emitDraw) {
-            if (m_features.test(DxvkContextFeature::DirectMultiDraw)) {
-              if constexpr (Indexed) {
-                m_cmd->cmdDrawMultiIndexed(batchSize, batch.data(),
-                  instanceCount, instanceIndex);
-              } else {
-                m_cmd->cmdDrawMulti(batchSize, batch.data(),
-                  instanceCount, instanceIndex);
-              }
+        if (emitDraw) {
+          if (m_features.test(DxvkContextFeature::DirectMultiDraw)) {
+            if constexpr (Indexed) {
+              m_cmd->cmdDrawMultiIndexed(batchSize, batch.data(),
+                instanceCount, instanceIndex);
             } else {
-              // This path only really exists for consistency reasons; all drivers
-              // we care about support MultiDraw natively, but debug tools may not.
-              if (unlikely(m_features.test(DxvkContextFeature::DebugUtils))) {
-                const char* procName = Indexed ? "vkCmdDrawMultiIndexedEXT" : "vkCmdDrawMultiEXT";
-                m_cmd->cmdBeginDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer,
-                  vk::makeLabel(0u, str::format(procName, "(", batchSize, ")").c_str()));
-              }
-
-              for (uint32_t i = 0; i < batchSize; i++) {
-                const auto& entry = batch[i];
-
-                if constexpr (Indexed) {
-                  m_cmd->cmdDrawIndexed(entry.indexCount, instanceCount,
-                    entry.firstIndex, entry.vertexOffset, instanceIndex);
-                } else {
-                  m_cmd->cmdDraw(entry.vertexCount, instanceCount,
-                    entry.firstVertex, instanceIndex);
-                }
-              }
-
-              if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
-                m_cmd->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
+              m_cmd->cmdDrawMulti(batchSize, batch.data(),
+                instanceCount, instanceIndex);
+            }
+          } else {
+            // This path only really exists for consistency reasons; all drivers
+            // we care about support MultiDraw natively, but debug tools may not.
+            if (unlikely(m_features.test(DxvkContextFeature::DebugUtils))) {
+              const char* procName = Indexed ? "vkCmdDrawMultiIndexedEXT" : "vkCmdDrawMultiEXT";
+              m_cmd->cmdBeginDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer,
+                vk::makeLabel(0u, str::format(procName, "(", batchSize, ")").c_str()));
             }
 
-            m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, 1u);
-            m_cmd->addStatCtr(DxvkStatCounter::CmdDrawsMerged, batchSize - 1u);
+            for (uint32_t i = 0; i < batchSize; i++) {
+              const auto& entry = batch[i];
 
-            batchSize = 0u;
+              if constexpr (Indexed) {
+                m_cmd->cmdDrawIndexed(entry.indexCount, instanceCount,
+                  entry.firstIndex, entry.vertexOffset, instanceIndex);
+              } else {
+                m_cmd->cmdDraw(entry.vertexCount, instanceCount,
+                  entry.firstVertex, instanceIndex);
+              }
+            }
+
+            if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
+              m_cmd->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
           }
+
+          m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, 1u);
+          m_cmd->addStatCtr(DxvkStatCounter::CmdDrawsMerged, batchSize - 1u);
+
+          batchSize = 0u;
         }
       }
     }
@@ -7789,7 +7799,7 @@ namespace dxvk {
     // has to make sure that no secondary command buffer is active. If we
     // allocate a new descriptor range and potentially re-bind the heap, we
     // need to re-allocate all sets too.
-    if (!m_cmd->canAllocateDescriptors(pipelineLayout)) {
+    if (unlikely(!m_cmd->canAllocateDescriptors(pipelineLayout))) {
       m_descriptorState.dirtyStages(VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT);
       m_flags.set(DxvkContextFlag::GpDirtySpecDataBlock);
 
@@ -7816,6 +7826,8 @@ namespace dxvk {
       for (auto& index : bufferIndices)
         index = 1u;
     }
+
+    const uint64_t trackingId = m_trackingId;
 
     // Scratch memory for descriptor updates
     for (auto setIndex : bit::BitMask(dirtySetMask)) {
@@ -7847,18 +7859,18 @@ namespace dxvk {
           buffer.descriptorType = uint16_t(binding.getDescriptorType());
 
           if (likely(sliceInfo.size))
-            trackUniformBufferBinding<TrackBindings>(binding, slice);
+            trackUniformBufferBinding<TrackBindings>(binding, slice, trackingId);
         } else {
           const auto& res = m_resources[binding.getResourceIndex()];
 
           switch (binding.getDescriptorType()) {
             case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: {
-              if (res.imageView && likely(e.descriptors[j] = res.imageView->getDescriptor(binding.getViewType()))) {
+              if (likely(res.imageView != nullptr) && likely(e.descriptors[j] = res.imageView->getDescriptor(binding.getViewType()))) {
                 if (likely(!res.imageView->isMultisampled() || binding.isMultisampled())) {
-                  trackImageViewBinding<TrackBindings, false>(binding, *res.imageView);
+                  trackImageViewBinding<TrackBindings, false>(binding, *res.imageView, trackingId);
                   break;
                 } else if (m_device->config().enableImplicitResolves) {
-                  auto view = m_implicitResolves.getResolveView(*res.imageView, m_trackingId);
+                  auto view = m_implicitResolves.getResolveView(*res.imageView, trackingId);
 
                   if (likely(e.descriptors[j] = view->getDescriptor(binding.getViewType()))) {
                     m_cmd->track(view->image(), DxvkAccess::Read);
@@ -7872,7 +7884,7 @@ namespace dxvk {
 
             case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
               if (res.imageView && likely(e.descriptors[j] = res.imageView->getDescriptor(binding.getViewType()))) {
-                trackImageViewBinding<TrackBindings, true>(binding, *res.imageView);
+                trackImageViewBinding<TrackBindings, true>(binding, *res.imageView, trackingId);
                 break;
               }
 
@@ -7881,7 +7893,7 @@ namespace dxvk {
 
             case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: {
               if (res.bufferView && likely(e.descriptors[j] = res.bufferView->getDescriptor(false))) {
-                trackBufferViewBinding<TrackBindings, false>(binding, *res.bufferView);
+                trackBufferViewBinding<TrackBindings, false>(binding, *res.bufferView, trackingId);
                 break;
               }
 
@@ -7890,7 +7902,7 @@ namespace dxvk {
 
             case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
               if (res.bufferView && likely(e.descriptors[j] = res.bufferView->getDescriptor(false))) {
-                trackBufferViewBinding<TrackBindings, true>(binding, *res.bufferView);
+                trackBufferViewBinding<TrackBindings, true>(binding, *res.bufferView, trackingId);
                 break;
               }
 
@@ -7899,7 +7911,7 @@ namespace dxvk {
 
             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
               if (res.bufferView && likely(e.descriptors[j] = res.bufferView->getDescriptor(true))) {
-                trackBufferViewBinding<TrackBindings, false>(binding, *res.bufferView);
+                trackBufferViewBinding<TrackBindings, false>(binding, *res.bufferView, trackingId);
                 break;
               }
 
@@ -7908,7 +7920,7 @@ namespace dxvk {
 
             case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
               if (res.bufferView && likely(e.descriptors[j] = res.bufferView->getDescriptor(true))) {
-                trackBufferViewBinding<TrackBindings, true>(binding, *res.bufferView);
+                trackBufferViewBinding<TrackBindings, true>(binding, *res.bufferView, trackingId);
                 break;
               }
 

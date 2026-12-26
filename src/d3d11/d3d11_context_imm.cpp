@@ -340,6 +340,56 @@ namespace dxvk {
   }
 
 
+  bool D3D11ImmediateContext::TryEmitInlineInvalidateBuffer(
+          D3D11Buffer*                pResource,
+          Rc<DxvkResourceAllocation>& bufferSlice) {
+    if (!m_csThread.isInline() || unlikely(IsInlineLockedByCurrentThread()))
+      return false;
+
+    DxvkBuffer* rawBuf = pResource->GetBufferPtr();
+
+    bool alreadyPinned = false;
+    for (uint32_t i = 0u; i < m_inlinePinnedBufferCount; i++) {
+      if (m_inlinePinnedBuffers[i].ptr() == rawBuf) {
+        alreadyPinned = true;
+        break;
+      }
+    }
+
+    if (unlikely(!alreadyPinned && m_inlinePinnedBufferCount >= InlinePinnedBufferCount))
+      return false;
+
+    if (unlikely(m_csDataType != D3D11CmdType::None)) {
+      m_csData = nullptr;
+      m_csDataType = D3D11CmdType::None;
+    }
+
+    auto cmd = [
+      cBuffer      = rawBuf,
+      cBufferSlice = std::move(bufferSlice)
+    ] (DxvkContext* ctx) mutable {
+      ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
+    };
+
+    if (likely(m_csChunk->push(cmd))) {
+      if (unlikely(!alreadyPinned))
+        m_inlinePinnedBuffers[m_inlinePinnedBufferCount++] = pResource->GetBuffer();
+      return true;
+    }
+
+    FlushCsChunkInternal();
+
+    if (likely(!IsInlineLockedByCurrentThread()))
+      ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+
+    // Pin after FlushCsChunkInternal + ConsiderFlush so rawBuf is guaranteed
+    // pinned to the exact fresh chunk that receives cmd.
+    m_inlinePinnedBuffers[m_inlinePinnedBufferCount++] = pResource->GetBuffer();
+    m_csChunk->push(cmd);
+    return true;
+  }
+
+
   HRESULT D3D11ImmediateContext::MapBuffer(
           D3D11Buffer*                pResource,
           D3D11_MAP                   MapType,
@@ -365,32 +415,34 @@ namespace dxvk {
       pMappedResource->RowPitch   = bufferSize;
       pMappedResource->DepthPitch = bufferSize;
 
-      // In inline execution mode when no prior CS commands or pending init
-      // commands exist, execute invalidateBuffer directly to avoid
-      // Rc<DxvkBuffer> refcount traffic and CS chunk serialization while
-      // preserving strict FIFO order with respect to init and draw commands.
-      if (!m_csChunk->empty()
-       || m_csDataType != D3D11CmdType::None
-       || unlikely(m_initHasPending->load(std::memory_order_acquire))
-       || !m_csThread.executeInlineDirect([
+      // In inline execution mode:
+      // 1. If the CS chunk is empty and no init commands are pending, execute
+      //    invalidateBuffer directly (zero CS chunk push, zero refcount traffic).
+      // 2. Otherwise, pin the DxvkBuffer once per CS chunk in m_inlinePinnedBuffers
+      //    so repeated discards in the same chunk push a 24-byte raw-pointer
+      //    command with zero per-draw Rc<DxvkBuffer> incRef/decRef atomics.
+      if (m_csChunk->empty()
+       && m_csDataType == D3D11CmdType::None
+       && likely(!m_initHasPending->load(std::memory_order_acquire))
+       && m_csThread.executeInlineDirect([
             cBuffer = pResource->GetBufferPtr(),
             &bufferSlice
           ] (DxvkContext* ctx) {
             ctx->invalidateBuffer(cBuffer, std::move(bufferSlice));
           })) {
-        EmitCs([
-          cBuffer      = pResource->GetBuffer(),
-          cBufferSlice = std::move(bufferSlice)
-        ] (DxvkContext* ctx) mutable {
-          ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
-        });
-      } else {
         m_directInlineCmdCount += 1u;
 
         // Bound memory growth for pure discard loops without draws or explicit flushes
         if (unlikely((m_directInlineCmdCount & 511u) == 0u)
          && likely(!IsInlineLockedByCurrentThread()))
           ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+      } else if (!TryEmitInlineInvalidateBuffer(pResource, bufferSlice)) {
+        EmitCs([
+          cBuffer      = pResource->GetBuffer(),
+          cBufferSlice = std::move(bufferSlice)
+        ] (DxvkContext* ctx) mutable {
+          ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
+        });
       }
 
       // Ignore small buffers here. These are often updated per
@@ -1202,6 +1254,18 @@ namespace dxvk {
 
 
   void D3D11ImmediateContext::EmitCsChunkInPlace(DxvkCsChunkRef& chunk) {
+    // Move chunk-pinned buffers onto the stack so they remain alive across
+    // synchronous inline execution (including on exceptions or re-entrant
+    // chunk recording) and release once the chunk completes.
+    std::array<Rc<DxvkBuffer>, InlinePinnedBufferCount> pinnedBuffers;
+    uint32_t pinnedCount = m_inlinePinnedBufferCount;
+
+    if (unlikely(pinnedCount != 0u)) {
+      for (uint32_t i = 0u; i < pinnedCount; i++)
+        pinnedBuffers[i] = std::move(m_inlinePinnedBuffers[i]);
+      m_inlinePinnedBufferCount = 0u;
+    }
+
     if (unlikely(m_initHasPending->load(std::memory_order_acquire))
      && !m_csThread.isInlineLockedByCurrentThread())
       m_parent->FlushInitCommands();

@@ -548,7 +548,7 @@ namespace {
 
     std::vector<const FakeSrv*> empty8(8u, nullptr);
 
-    // 2 consecutive image SRVs (nagi_bench PSSetShaderResources(0, 2)) -> 1 CS command.
+    // 2 consecutive image SRVs (PSSetShaderResources(0, 2)) -> 1 CS command.
     runCase(empty8, 0u, { &img1, &img2 }, 1u);
 
     // 4 consecutive image SRVs -> 1 CS command.
