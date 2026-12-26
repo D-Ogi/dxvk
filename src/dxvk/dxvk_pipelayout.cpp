@@ -61,7 +61,20 @@ namespace dxvk {
   }
 
 
+  DxvkDescriptorSetLayout::DxvkDescriptorSetLayout(
+          uint32_t                    descriptorSize,
+          uint32_t                    setSize,
+          uint32_t                    count,
+    const DxvkDescriptorUpdateInfo*   infos)
+  : m_device(nullptr), m_bindingCount(count) {
+    m_heap.update = DxvkDescriptorUpdateList(descriptorSize, setSize, count, infos);
+  }
+
+
   DxvkDescriptorSetLayout::~DxvkDescriptorSetLayout() {
+    if (!m_device)
+      return;
+
     auto vk = m_device->vkd();
 
     if (!m_device->canUseDescriptorHeap()) {

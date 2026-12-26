@@ -106,6 +106,21 @@ namespace dxvk {
             uint32_t                  descriptorCount,
       const DxvkDescriptorUpdateInfo* descriptorInfos);
 
+    /**
+     * \brief Builds descriptor update list with a fixed descriptor size
+     *
+     * Used by host unit tests without a Vulkan device.
+     * \param [in] descriptorSize Fixed descriptor byte size
+     * \param [in] setSize Total descriptor set size, in bytes
+     * \param [in] descriptorCount Number of descriptors
+     * \param [in] descriptorInfos Descriptor infos
+     */
+    DxvkDescriptorUpdateList(
+            uint32_t                  descriptorSize,
+            uint32_t                  setSize,
+            uint32_t                  descriptorCount,
+      const DxvkDescriptorUpdateInfo* descriptorInfos);
+
     ~DxvkDescriptorUpdateList();
 
     /**
@@ -131,6 +146,12 @@ namespace dxvk {
     DxvkDevice* m_device = nullptr;
 
     small_vector<DxvkDescriptorUpdateEntry, 16u> m_entries;
+
+    void init(
+            uint32_t                  fixedDescriptorSize,
+            uint32_t                  setSize,
+            uint32_t                  descriptorCount,
+      const DxvkDescriptorUpdateInfo* descriptorInfos);
 
     void addCopy(const DxvkDescriptorUpdateRange& range);
 

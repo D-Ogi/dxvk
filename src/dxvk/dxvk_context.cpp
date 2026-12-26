@@ -8859,8 +8859,20 @@ namespace dxvk {
     
     if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasTransformFeedback))
       this->updateTransformFeedbackState();
-    
-    this->updateDynamicState();
+
+    if (unlikely(m_flags.any(
+        DxvkContextFlag::GpDirtyViewport,
+        DxvkContextFlag::GpDirtyDepthClip,
+        DxvkContextFlag::GpDirtyMultisampleState,
+        DxvkContextFlag::GpDirtySampleLocations,
+        DxvkContextFlag::GpDirtyBlendConstants,
+        DxvkContextFlag::GpDirtyRasterizerState,
+        DxvkContextFlag::GpDirtyDepthTest,
+        DxvkContextFlag::GpDirtyStencilTest,
+        DxvkContextFlag::GpDirtyStencilRef,
+        DxvkContextFlag::GpDirtyDepthBias,
+        DxvkContextFlag::GpDirtyDepthBounds)))
+      this->updateDynamicState();
     
     if (m_flags.all(DxvkContextFlag::GpHasPushData, DxvkContextFlag::DirtyPushData))
       this->updatePushData<VK_PIPELINE_BIND_POINT_GRAPHICS>();

@@ -15,6 +15,15 @@ namespace dxvk {
   }
 
 
+  DxvkDescriptorCopyWorker::DxvkDescriptorCopyWorker(WriteBufferDescriptorsFn* writeBufferFn)
+  : m_device        (nullptr),
+    m_vkd           (nullptr),
+    m_appendFence   (new sync::Fence()),
+    m_consumeFence  (new sync::Fence()),
+    m_writeBufferDescriptorsFn(writeBufferFn) {
+  }
+
+
   DxvkDescriptorCopyWorker::~DxvkDescriptorCopyWorker() {
     if (m_thread.joinable()) {
       m_consumeFence->wait(m_appendFence->value());
@@ -98,11 +107,13 @@ namespace dxvk {
     for (uint32_t i = 0u; i < block.rangeCount; i++) {
       const auto& range = block.ranges[i];
 
-      m_writeBufferDescriptorsFn(this,
-        scratchDescriptors.data(), range.bufferCount, e.buffers);
+      if (range.bufferCount) {
+        m_writeBufferDescriptorsFn(this,
+          scratchDescriptors.data(), range.bufferCount, e.buffers);
 
-      for (uint32_t j = 0u; j < range.bufferCount; j++)
-        e.descriptors[e.buffers[j].indexInSet] = &scratchDescriptors[j];
+        for (uint32_t j = 0u; j < range.bufferCount; j++)
+          e.descriptors[e.buffers[j].indexInSet] = &scratchDescriptors[j];
+      }
 
       range.layout->update(range.descriptorMemory, e.descriptors);
 
@@ -110,9 +121,10 @@ namespace dxvk {
       e.buffers += range.bufferCount;
     }
 
-    // Reset entire block to avoid stale descriptors if
-    // anything goes wrong; may improve debuggability.
-    block = Block();
+    // Reset scalar counts only; avoid a 102 KiB zero-fill on every flush.
+    block.descriptorCount = 0u;
+    block.bufferCount = 0u;
+    block.rangeCount = 0u;
   }
 
 

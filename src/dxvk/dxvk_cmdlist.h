@@ -315,7 +315,27 @@ namespace dxvk {
     template<typename T>
     void track(Rc<T> object) {
       static_assert(!std::is_same_v<T, DxvkSampler>);
+      static_assert(!std::is_same_v<T, DxvkResourceAllocation>);
       m_objectTracker.track<DxvkObjectRef<T>>(std::move(object));
+    }
+
+    /**
+     * \brief Tracks a resource allocation directly for batched release
+     *
+     * Avoids polymorphic object-tracker overhead and per-allocation mutex
+     * traffic on high-frequency dynamic buffer discards.
+     * \param [in] allocation Resource allocation to keep alive
+     */
+    void track(Rc<DxvkResourceAllocation>&& allocation) {
+      if (likely(allocation != nullptr))
+        m_trackedAllocations.push_back(allocation.unsafeExtract());
+    }
+
+    void track(const Rc<DxvkResourceAllocation>& allocation) {
+      if (likely(allocation != nullptr)) {
+        allocation->incRef();
+        m_trackedAllocations.push_back(allocation.ptr());
+      }
     }
 
     /**
@@ -388,6 +408,7 @@ namespace dxvk {
      * \brief Notifies resources and signals
      */
     void notifyObjects() {
+      releaseTrackedAllocations();
       m_objectTracker.clear();
       m_signalTracker.notify();
     }
@@ -1387,6 +1408,9 @@ namespace dxvk {
     VkDeviceSize                    m_descriptorOffset = 0u;
 
     std::vector<DxvkGraphicsPipeline*> m_pipelines;
+    std::vector<DxvkResourceAllocation*> m_trackedAllocations;
+
+    void releaseTrackedAllocations();
 
     bool m_descriptorHeapInvalidated = false;
 

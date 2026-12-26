@@ -71,6 +71,15 @@ namespace dxvk {
 
     DxvkDescriptorCopyWorker(const Rc<DxvkDevice>& device);
 
+    /**
+     * \brief Creates an inline-only descriptor copy worker without a device
+     *
+     * Used by host unit tests to verify inline descriptor writes and
+     * block flushing parity without a Vulkan device.
+     * \param [in] writeBufferFn Callback used to materialize buffer descriptors
+     */
+    explicit DxvkDescriptorCopyWorker(WriteBufferDescriptorsFn* writeBufferFn);
+
     ~DxvkDescriptorCopyWorker();
 
     /**
@@ -105,6 +114,14 @@ namespace dxvk {
       range.descriptorCount = descriptorCount;
       range.bufferCount = bufferCount;
       return result;
+    }
+
+    /**
+     * \brief Queries whether the current ring block has queued entries
+     * \returns \c true if at least one descriptor range is queued
+     */
+    bool hasPendingEntries() const {
+      return m_blocks[m_blockIndex].rangeCount != 0u;
     }
 
     /**

@@ -292,30 +292,14 @@ namespace dxvk {
      * \returns The new buffer slice
      */
     Rc<DxvkResourceAllocation> allocateStorage(DxvkLocalAllocationCache* cache) {
-      DxvkAllocationInfo allocationInfo = { };
-      allocationInfo.resourceCookie = cookie();
-      allocationInfo.properties = m_properties;
-
-      VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-      info.flags = m_info.flags;
-      info.usage = m_info.usage;
-      info.size = m_info.size;
-      m_sharingMode.fill(info);
-
-      if (unlikely(m_info.dedicatedStorage)) {
-        if (m_info.retainedStorages)
-          return allocateRetainedStorage(info, allocationInfo, cache);
-
-        DxvkAllocationInfo dedicatedInfo = allocationInfo;
-        dedicatedInfo.mode.set(DxvkAllocationMode::Dedicated);
-
-        if (auto storage = m_allocator->createBufferResource(info, dedicatedInfo, nullptr)) {
-          m_allocator->markOfferDedicated(storage.ptr());
-          return storage;
-        }
+      if (likely(cache && m_canUseLocalCache
+              && !m_allocator->isOomInjectionEnabled()
+              && cache->matchesMemoryTypes(m_cacheMemoryTypes))) {
+        if (auto* allocation = cache->allocateFromPool(m_cachePoolIndex))
+          return allocation;
       }
 
-      return m_allocator->createBufferResource(info, allocationInfo, cache);
+      return allocateStorageSlow(cache);
     }
 
     /**
@@ -452,6 +436,9 @@ namespace dxvk {
     uint32_t                    m_version       = 0u;
 
     bool                        m_stableAddress = false;
+    bool                        m_canUseLocalCache = false;
+    uint32_t                    m_cacheMemoryTypes = 0u;
+    uint32_t                    m_cachePoolIndex = 0u;
 
     DxvkResourceBufferInfo      m_bufferInfo    = { };
 
@@ -467,6 +454,34 @@ namespace dxvk {
     // thread (deferred contexts), so the lock is necessary
     dxvk::mutex                 m_retainedMutex;
     std::vector<Rc<DxvkResourceAllocation>> m_retained;
+
+    Rc<DxvkResourceAllocation> allocateStorageSlow(
+            DxvkLocalAllocationCache*   cache) {
+      DxvkAllocationInfo allocationInfo = { };
+      allocationInfo.resourceCookie = cookie();
+      allocationInfo.properties = m_properties;
+
+      VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+      info.flags = m_info.flags;
+      info.usage = m_info.usage;
+      info.size = m_info.size;
+      m_sharingMode.fill(info);
+
+      if (unlikely(m_info.dedicatedStorage)) {
+        if (m_info.retainedStorages)
+          return allocateRetainedStorage(info, allocationInfo, cache);
+
+        DxvkAllocationInfo dedicatedInfo = allocationInfo;
+        dedicatedInfo.mode.set(DxvkAllocationMode::Dedicated);
+
+        if (auto storage = m_allocator->createBufferResource(info, dedicatedInfo, nullptr)) {
+          m_allocator->markOfferDedicated(storage.ptr());
+          return storage;
+        }
+      }
+
+      return m_allocator->createBufferResource(info, allocationInfo, cache);
+    }
 
     Rc<DxvkResourceAllocation> allocateRetainedStorage(
       const VkBufferCreateInfo&         info,

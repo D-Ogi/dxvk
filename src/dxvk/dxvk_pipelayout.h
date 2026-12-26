@@ -921,6 +921,22 @@ namespace dxvk {
             DxvkDevice*                 device,
       const DxvkDescriptorSetLayoutKey& key);
 
+    /**
+     * \brief Creates a host-only descriptor set layout from update entries
+     *
+     * Used by host unit tests to exercise descriptor copy updates without
+     * a Vulkan device.
+     * \param [in] descriptorSize Fixed descriptor byte size
+     * \param [in] setSize Total descriptor set size, in bytes
+     * \param [in] count Number of update entries
+     * \param [in] infos Update entry array
+     */
+    DxvkDescriptorSetLayout(
+            uint32_t                    descriptorSize,
+            uint32_t                    setSize,
+            uint32_t                    count,
+      const DxvkDescriptorUpdateInfo*   infos);
+
     ~DxvkDescriptorSetLayout();
 
     /**

@@ -83,6 +83,25 @@ namespace dxvk {
           uint32_t                  descriptorCount,
     const DxvkDescriptorUpdateInfo* descriptorInfos)
   : m_device(device) {
+    init(0u, setSize, descriptorCount, descriptorInfos);
+  }
+
+
+  DxvkDescriptorUpdateList::DxvkDescriptorUpdateList(
+          uint32_t                  descriptorSize,
+          uint32_t                  setSize,
+          uint32_t                  descriptorCount,
+    const DxvkDescriptorUpdateInfo* descriptorInfos)
+  : m_device(nullptr) {
+    init(descriptorSize, setSize, descriptorCount, descriptorInfos);
+  }
+
+
+  void DxvkDescriptorUpdateList::init(
+          uint32_t                  fixedDescriptorSize,
+          uint32_t                  setSize,
+          uint32_t                  descriptorCount,
+    const DxvkDescriptorUpdateInfo* descriptorInfos) {
     // Concatenate update infos with view indices (if any) and sort
     // by offset, so that we can more easily process the list.
     using Entry = std::pair<int32_t, DxvkDescriptorUpdateInfo>;
@@ -128,7 +147,9 @@ namespace dxvk {
         range.dstOffset = info.offset;
         range.srcIndex = uint32_t(index);
         range.descriptorCount = 1u;
-        range.descriptorSize = getDescriptorSize(info.descriptorType);
+        range.descriptorSize = fixedDescriptorSize
+          ? fixedDescriptorSize
+          : getDescriptorSize(info.descriptorType);
 
         rangeType = info.descriptorType;
       }

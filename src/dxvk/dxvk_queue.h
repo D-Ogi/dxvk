@@ -247,7 +247,8 @@ namespace dxvk {
 
     void finishEntry(
             DxvkSubmitEntry&    entry,
-            uint64_t            submissionTimeout);
+            uint64_t            submissionTimeout,
+            bool                waitSemaphores);
 
     void submitInline(
             DxvkSubmitEntry&&   entry);

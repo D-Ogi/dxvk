@@ -5409,6 +5409,71 @@ namespace dxvk {
           ID3D11ShaderResourceView* const*  ppResources) {
     auto& bindings = m_state.srv[ShaderStage];
 
+    if (NumResources == 1u) {
+      auto resView = static_cast<D3D11ShaderResourceView*>(ppResources[0u]);
+
+      if (bindings.views[StartSlot] != resView) {
+        if (likely(resView != nullptr)) {
+          if (unlikely(resView->TestHazards())) {
+            if (TestSrvHazards<ShaderStage>(resView))
+              resView = nullptr;
+
+            bindings.hazardous.set(StartSlot, resView);
+          }
+        }
+
+        bindings.views[StartSlot] = resView;
+
+        if (!DirtyShaderResource(ShaderStage, StartSlot, !resView))
+          BindShaderResource(ShaderStage, StartSlot, resView);
+      }
+
+      bindings.maxCount = std::clamp(StartSlot + 1u,
+        bindings.maxCount, uint32_t(bindings.views.size()));
+      return;
+    }
+
+    constexpr uint32_t MaxCoalescedImageViews = 4u;
+    std::array<uint32_t, MaxCoalescedImageViews>          imgSlots = { };
+    std::array<Rc<DxvkImageView>, MaxCoalescedImageViews> imgViews;
+    uint32_t imgCount = 0u;
+
+    auto flushImageViews = [&] () {
+      if (imgCount == 1u) {
+        EmitCs([
+          cSlotId = imgSlots[0u],
+          cStage  = GetShaderStage(ShaderStage),
+          cView   = std::move(imgViews[0u])
+        ] (DxvkContext* ctx) mutable {
+          ctx->bindResourceImageView(cStage, cSlotId,
+            Forwarder::move(cView));
+        });
+      } else if (imgCount == 2u) {
+        EmitCs([
+          cSlot0 = imgSlots[0u],
+          cSlot1 = imgSlots[1u],
+          cStage = GetShaderStage(ShaderStage),
+          cView0 = std::move(imgViews[0u]),
+          cView1 = std::move(imgViews[1u])
+        ] (DxvkContext* ctx) mutable {
+          ctx->bindResourceImageView(cStage, cSlot0, Forwarder::move(cView0));
+          ctx->bindResourceImageView(cStage, cSlot1, Forwarder::move(cView1));
+        });
+      } else if (imgCount > 2u) {
+        EmitCs([
+          cCount = imgCount,
+          cStage = GetShaderStage(ShaderStage),
+          cSlots = imgSlots,
+          cViews = std::move(imgViews)
+        ] (DxvkContext* ctx) mutable {
+          for (uint32_t k = 0u; k < cCount; k++)
+            ctx->bindResourceImageView(cStage, cSlots[k], Forwarder::move(cViews[k]));
+        });
+      }
+
+      imgCount = 0u;
+    };
+
     for (uint32_t i = 0; i < NumResources; i++) {
       auto resView = static_cast<D3D11ShaderResourceView*>(ppResources[i]);
 
@@ -5427,10 +5492,27 @@ namespace dxvk {
 
         bindings.views[StartSlot + i] = resView;
 
-        if (!DirtyShaderResource(ShaderStage, StartSlot + i, !resView))
-          BindShaderResource(ShaderStage, StartSlot + i, resView);
+        if (!DirtyShaderResource(ShaderStage, StartSlot + i, !resView)) {
+          if (likely(resView != nullptr
+                  && resView->GetViewInfo().Dimension != D3D11_RESOURCE_DIMENSION_BUFFER)) {
+            if (unlikely(imgCount == MaxCoalescedImageViews))
+              flushImageViews();
+
+            imgSlots[imgCount] = D3D11ShaderResourceMapping::computeSrvBinding(ShaderStage, StartSlot + i);
+            imgViews[imgCount] = resView->GetImageView();
+            imgCount += 1u;
+          } else {
+            if (unlikely(imgCount > 0u))
+              flushImageViews();
+
+            BindShaderResource(ShaderStage, StartSlot + i, resView);
+          }
+        }
       }
     }
+
+    if (likely(imgCount > 0u))
+      flushImageViews();
 
     bindings.maxCount = std::clamp(StartSlot + NumResources,
       bindings.maxCount, uint32_t(bindings.views.size()));

@@ -452,6 +452,15 @@ namespace dxvk {
   }
 
   
+  void DxvkCommandList::releaseTrackedAllocations() {
+    if (!m_trackedAllocations.empty()) {
+      DxvkMemoryAllocator::releaseAllocationBatch(
+        m_trackedAllocations.data(), m_trackedAllocations.size());
+      m_trackedAllocations.clear();
+    }
+  }
+
+
   void DxvkCommandList::reset() {
     resetCheckpoints();
 
@@ -461,6 +470,7 @@ namespace dxvk {
 
     // Free resources and other objects
     // that are no longer in use
+    releaseTrackedAllocations();
     m_objectTracker.clear();
 
     // Less important stuff

@@ -623,6 +623,7 @@ namespace dxvk {
     friend DxvkResourceAllocationList;
 
     friend struct DxvkMemoryChunk;
+    friend struct DxvkMemoryPerfTestAccess;
     friend class DxvkLocalAllocationCache;
     friend class DxvkSharedAllocationCache;
   public:
@@ -929,6 +930,7 @@ namespace dxvk {
    */
   class DxvkLocalAllocationCache {
     friend DxvkMemoryAllocator;
+    friend struct DxvkMemoryPerfTestAccess;
   public:
     // Cache allocations up to 128 kiB
     constexpr static uint32_t PoolCount = 10u;
@@ -998,6 +1000,31 @@ namespace dxvk {
      */
     static VkDeviceSize computeAllocationSize(
             uint32_t                    index);
+
+    /**
+     * \brief Checks whether this cache's memory types are compatible
+     * \param [in] memoryTypeBits Allowed memory type bitmask
+     * \returns \c true if all cached memory types are in \p memoryTypeBits
+     */
+    force_inline bool matchesMemoryTypes(uint32_t memoryTypeBits) const {
+      return m_memoryTypes && !(m_memoryTypes & ~memoryTypeBits);
+    }
+
+    /**
+     * \brief Pops one cached allocation from a precomputed pool index
+     * \param [in] poolIndex Pool index from \c computePoolIndex
+     * \returns Cached allocation, or \c nullptr if the pool is empty
+     */
+    force_inline DxvkResourceAllocation* allocateFromPool(uint32_t poolIndex) {
+      DxvkResourceAllocation* allocation = m_pools[poolIndex];
+
+      if (unlikely(!allocation))
+        return nullptr;
+
+      m_pools[poolIndex] = allocation->m_nextCached;
+      allocation->m_nextCached = nullptr;
+      return allocation;
+    }
 
   private:
 
@@ -1075,6 +1102,24 @@ namespace dxvk {
             DxvkResourceAllocation*     allocation);
 
     /**
+     * \brief Frees a singly-linked chain of cacheable allocations for one pool
+     *
+     * Appends the chain into the pool's free list under a single \c m_freeMutex
+     * lock, splitting off exact capacity-sized lists into \c m_pools under a
+     * single \c m_poolMutex lock.
+     * \param [in] poolIndex Pool index matching every allocation in the chain
+     * \param [in] head First allocation in the chain
+     * \param [in] tail Last allocation in the chain (\c tail->m_nextCached == nullptr)
+     * \param [in] count Exact number of allocations in the chain
+     * \returns Singly-linked list of overflow allocations to destroy, or \c nullptr
+     */
+    DxvkResourceAllocation* freeAllocationChain(
+            uint32_t                    poolIndex,
+            DxvkResourceAllocation*     head,
+            DxvkResourceAllocation*     tail,
+            uint32_t                    count);
+
+    /**
      * \brief Queries statistics
      * \returns Cache statistics
      */
@@ -1135,6 +1180,11 @@ namespace dxvk {
 
     VkDeviceSize                m_cacheSize = 0u;
     VkDeviceSize                m_maxCacheSize = 0u;
+
+    DxvkResourceAllocation* insertFullListLocked(
+            uint32_t                    poolIndex,
+            Pool&                       pool,
+            DxvkResourceAllocation*     listHead);
 
   };
 
@@ -1609,6 +1659,49 @@ namespace dxvk {
     auto pollRelocationList(uint32_t count, VkDeviceSize size) {
       return m_relocations.poll(count, size);
     }
+
+    /**
+     * \brief Queries whether test out-of-memory injection is enabled
+     * \returns \c true if OOM injection is active
+     */
+    bool isOomInjectionEnabled() const {
+      return m_injectOutOfMemory;
+    }
+
+    /**
+     * \brief Retrieves allowed global buffer memory type mask for usage flags
+     * \param [in] usage Vulkan buffer usage flags
+     * \returns Compatible memory type mask for suballocated global buffers
+     */
+    uint32_t getGlobalBufferMemoryTypeMask(VkBufferUsageFlags usage) {
+      if (likely(!(usage & ~m_globalBufferUsageFlags)))
+        return m_globalBufferMemoryTypes;
+
+      return findGlobalBufferMemoryTypeMask(usage);
+    }
+
+    /**
+     * \brief Releases a batch of tracked allocations from a completed command list
+     *
+     * Decrements the reference count of every allocation. Allocations reaching
+     * zero that are cacheable and have no special flags or attached buffer views
+     * are grouped per shared cache and pool index and returned via
+     * \c freeAllocationChain under one lock per pool; all other allocations fall
+     * back to \c DxvkResourceAllocation::free().
+     * \param [in] allocations Array of owned allocation pointers
+     * \param [in] count Number of allocations in the array
+     */
+    static void releaseAllocationBatch(
+            DxvkResourceAllocation* const* allocations,
+            size_t                         count);
+
+    /**
+     * \brief Queries whether an allocation is eligible for batched cache release
+     * \param [in] allocation Allocation whose refcount has reached zero
+     * \returns \c true if it may be returned via \c freeAllocationChain
+     */
+    static bool canBatchRelease(
+      const DxvkResourceAllocation*        allocation);
 
   private:
 

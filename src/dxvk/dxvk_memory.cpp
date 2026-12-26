@@ -537,6 +537,9 @@ namespace dxvk {
 
 
   DxvkSharedAllocationCache::~DxvkSharedAllocationCache() {
+    if (!m_allocator)
+      return;
+
     for (const auto& freeList : m_freeLists)
       m_allocator->freeCachedAllocations(freeList.head);
 
@@ -578,6 +581,60 @@ namespace dxvk {
   }
 
 
+  DxvkResourceAllocation* DxvkSharedAllocationCache::insertFullListLocked(
+          uint32_t                    poolIndex,
+          Pool&                       pool,
+          DxvkResourceAllocation*     listHead) {
+    if (unlikely(m_nextList < 0)) {
+      // Cache is currently full, see if we can steal a list from
+      // the largest pool. This automatically balances pool sizes
+      // under cache pressure.
+      uint32_t largestPoolIndex = 0;
+
+      for (uint32_t i = 1; i < PoolCount; i++) {
+        if (m_pools[i].listCount > m_pools[largestPoolIndex].listCount)
+          largestPoolIndex = i;
+      }
+
+      // If the current pool is already (one of) the largest, give up
+      // and free the entire list to avoid pools playing ping-pong.
+      if (m_pools[largestPoolIndex].listCount == pool.listCount)
+        return listHead;
+
+      // Move first list of largest pool to current pool and free any
+      // allocations associated with it.
+      auto& largestPool = m_pools[largestPoolIndex];
+      int32_t listIndex = largestPool.listIndex;
+
+      DxvkResourceAllocation* result = m_lists[listIndex].head;
+      largestPool.listIndex = m_lists[listIndex].next;
+      largestPool.listCount -= 1u;
+
+      m_lists[listIndex].head = listHead;
+      m_lists[listIndex].next = pool.listIndex;
+
+      pool.listIndex = listIndex;
+      pool.listCount += 1u;
+      return result;
+    } else {
+      // Otherwise, allocate a fresh list and assign it to the pool
+      int32_t listIndex = m_nextList;
+      m_nextList = m_lists[listIndex].next;
+
+      m_lists[listIndex].head = listHead;
+      m_lists[listIndex].next = pool.listIndex;
+
+      pool.listIndex = listIndex;
+      pool.listCount += 1u;
+
+      if ((m_cacheSize += PoolCapacityInBytes) > m_maxCacheSize)
+        m_maxCacheSize = m_cacheSize;
+
+      return nullptr;
+    }
+  }
+
+
   DxvkResourceAllocation* DxvkSharedAllocationCache::freeAllocation(
           DxvkResourceAllocation*     allocation) {
     uint32_t poolIndex = DxvkLocalAllocationCache::computePoolIndex(allocation->m_size);
@@ -598,57 +655,71 @@ namespace dxvk {
     }
 
     // Add free list to the pool if possible.
+    std::unique_lock poolLock(m_poolMutex);
+    return insertFullListLocked(poolIndex, m_pools[poolIndex], allocation);
+  }
+
+
+  DxvkResourceAllocation* DxvkSharedAllocationCache::freeAllocationChain(
+          uint32_t                    poolIndex,
+          DxvkResourceAllocation*     head,
+          DxvkResourceAllocation*     tail,
+          uint32_t                    count) {
+    if (!count || !head || !tail)
+      return nullptr;
+
+    small_vector<DxvkResourceAllocation*, 16> fullLists;
+
+    { std::unique_lock freeLock(m_freeMutex);
+      auto& list = m_freeLists[poolIndex];
+      uint32_t cap = list.capacity;
+
+      tail->m_nextCached = list.head;
+      DxvkResourceAllocation* cur = head;
+      uint32_t total = uint32_t(list.size) + count;
+
+      while (total >= cap) {
+        DxvkResourceAllocation* chunkHead = cur;
+        DxvkResourceAllocation* chunkTail = cur;
+
+        for (uint32_t i = 1u; i < cap; i++)
+          chunkTail = chunkTail->m_nextCached;
+
+        cur = chunkTail->m_nextCached;
+        chunkTail->m_nextCached = nullptr;
+
+        fullLists.push_back(chunkHead);
+        total -= cap;
+      }
+
+      list.head = cur;
+      list.size = uint16_t(total);
+    }
+
+    if (fullLists.empty())
+      return nullptr;
+
+    DxvkResourceAllocation* toFreeHead = nullptr;
+
     { std::unique_lock poolLock(m_poolMutex);
       auto& pool = m_pools[poolIndex];
 
-      if (unlikely(m_nextList < 0)) {
-        // Cache is currently full, see if we can steal a list from
-        // the largest pool. This automatically balances pool sizes
-        // under cache pressure.
-        uint32_t largestPoolIndex = 0;
+      for (DxvkResourceAllocation* chunkHead : fullLists) {
+        DxvkResourceAllocation* evicted = insertFullListLocked(poolIndex, pool, chunkHead);
 
-        for (uint32_t i = 1; i < PoolCount; i++) {
-          if (m_pools[i].listCount > m_pools[largestPoolIndex].listCount)
-            largestPoolIndex = i;
+        if (evicted) {
+          DxvkResourceAllocation* evictedTail = evicted;
+
+          while (evictedTail->m_nextCached)
+            evictedTail = evictedTail->m_nextCached;
+
+          evictedTail->m_nextCached = toFreeHead;
+          toFreeHead = evicted;
         }
-
-        // If the current pool is already (one of) the largest, give up
-        // and free the entire list to avoid pools playing ping-pong.
-        if (m_pools[largestPoolIndex].listCount == pool.listCount)
-          return allocation;
-
-        // Move first list of largest pool to current pool and free any
-        // allocations associated with it.
-        auto& largestPool = m_pools[largestPoolIndex];
-        int32_t listIndex = largestPool.listIndex;
-
-        DxvkResourceAllocation* result = m_lists[listIndex].head;
-        largestPool.listIndex = m_lists[listIndex].next;
-        largestPool.listCount -= 1u;
-
-        m_lists[listIndex].head = allocation;
-        m_lists[listIndex].next = pool.listIndex;
-
-        pool.listIndex = listIndex;
-        pool.listCount += 1u;
-        return result;
-      } else {
-        // Otherwise, allocate a fresh list and assign it to the pool
-        int32_t listIndex = m_nextList;
-        m_nextList = m_lists[listIndex].next;
-
-        m_lists[listIndex].head = allocation;
-        m_lists[listIndex].next = pool.listIndex;
-
-        pool.listIndex = listIndex;
-        pool.listCount += 1u;
-
-        if ((m_cacheSize += PoolCapacityInBytes) > m_maxCacheSize)
-          m_maxCacheSize = m_cacheSize;
-
-        return nullptr;
       }
     }
+
+    return toFreeHead;
   }
 
 
@@ -1916,6 +1987,100 @@ namespace dxvk {
 
     for (size_t i = 0; i < cache->m_pools.size(); i++)
       freeCachedAllocationsLocked(std::exchange(cache->m_pools[i], nullptr));
+  }
+
+
+  bool DxvkMemoryAllocator::canBatchRelease(
+    const DxvkResourceAllocation* allocation) {
+    return allocation->m_flags.test(DxvkAllocationFlag::CanCache)
+        && !allocation->m_flags.any(DxvkAllocationFlag::OfferDedicated,
+                                    DxvkAllocationFlag::ClearOnFree)
+        && !allocation->m_bufferViews
+        && allocation->m_size <= DxvkLocalAllocationCache::MaxSize
+        && allocation->m_type != nullptr
+        && allocation->m_type->sharedCache != nullptr;
+  }
+
+
+  void DxvkMemoryAllocator::releaseAllocationBatch(
+          DxvkResourceAllocation* const* allocations,
+          size_t                         count) {
+    struct PoolChain {
+      DxvkResourceAllocation* head = nullptr;
+      DxvkResourceAllocation* tail = nullptr;
+      uint32_t                count = 0u;
+    };
+
+    constexpr uint32_t PoolCount = DxvkLocalAllocationCache::PoolCount;
+    std::array<PoolChain, PoolCount> chains = { };
+    DxvkSharedAllocationCache* batchCache = nullptr;
+
+    auto flushBatch = [&] () {
+      if (!batchCache)
+        return;
+
+      DxvkResourceAllocation* overflowHead = nullptr;
+
+      for (uint32_t p = 0u; p < PoolCount; p++) {
+        auto& chain = chains[p];
+
+        if (!chain.count)
+          continue;
+
+        DxvkResourceAllocation* overflow = batchCache->freeAllocationChain(
+          p, chain.head, chain.tail, chain.count);
+
+        if (overflow) {
+          DxvkResourceAllocation* tail = overflow;
+
+          while (tail->m_nextCached)
+            tail = tail->m_nextCached;
+
+          tail->m_nextCached = overflowHead;
+          overflowHead = overflow;
+        }
+
+        chain = PoolChain();
+      }
+
+      if (overflowHead && batchCache->m_allocator)
+        batchCache->m_allocator->freeCachedAllocations(overflowHead);
+
+      batchCache = nullptr;
+    };
+
+    for (size_t i = 0u; i < count; i++) {
+      DxvkResourceAllocation* allocation = allocations[i];
+
+      if (allocation->m_useCount.fetch_sub(1u) != 1u)
+        continue;
+
+      if (likely(canBatchRelease(allocation))) {
+        DxvkSharedAllocationCache* cache = allocation->m_type->sharedCache;
+
+        if (unlikely(batchCache != cache)) {
+          if (batchCache != nullptr)
+            flushBatch();
+
+          batchCache = cache;
+        }
+
+        uint32_t poolIndex = DxvkLocalAllocationCache::computePoolIndex(allocation->m_size);
+        auto& chain = chains[poolIndex];
+
+        allocation->m_nextCached = chain.head;
+
+        if (!chain.head)
+          chain.tail = allocation;
+
+        chain.head = allocation;
+        chain.count += 1u;
+      } else {
+        allocation->free();
+      }
+    }
+
+    flushBatch();
   }
 
 

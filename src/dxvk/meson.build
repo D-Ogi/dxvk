@@ -136,6 +136,17 @@ dxvk_cs_inline_test = executable('dxvk_cs_inline_test', 'dxvk_cs_inline_test.cpp
 )
 test('dxvk-cs-inline-fastpath', dxvk_cs_inline_test)
 
+# Host test of descriptor worker scalar block reset, freeAllocationChain batching,
+# local allocation cache fast-pop/OOM bypass, and coalesced SRV bind ordering.
+dxvk_inline_perf2_test = executable('dxvk_inline_perf2_test', 'dxvk_inline_perf2_test.cpp',
+  dependencies        : [ dxvk_dep, dxbc_spirv_dep, vkcommon_dep, lib_gdi32, lib_dxgi,
+                          lib_advapi32, lib_shell32, lib_ole32, lib_uuid,
+                          cpp.find_library('psapi') ] + dxvk_extra_deps,
+  include_directories : [ dxvk_include_path ],
+  install : false,
+)
+test('dxvk-inline-perf2', dxvk_inline_perf2_test)
+
 # Host test of DxvkBarrierBatch shared-image shader-write barrier preservation.
 # Drives DxvkBarrierBatch directly without a Vulkan device or GPU.
 dxvk_barrier_test = executable('dxvk_barrier_test', 'dxvk_barrier_test.cpp',

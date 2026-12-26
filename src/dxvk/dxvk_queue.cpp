@@ -325,7 +325,7 @@ namespace dxvk {
       entry = std::move(front);
     }
 
-    finishEntry(entry, submissionTimeout);
+    finishEntry(entry, submissionTimeout, wait);
     return true;
   }
 
@@ -394,14 +394,15 @@ namespace dxvk {
       DxvkSubmitEntry entry = std::move(m_finishQueue.front());
       lock.unlock();
 
-      finishEntry(entry, submissionTimeout);
+      finishEntry(entry, submissionTimeout, true);
     }
   }
 
 
   void DxvkSubmissionQueue::finishEntry(
           DxvkSubmitEntry&    entry,
-          uint64_t            submissionTimeout) {
+          uint64_t            submissionTimeout,
+          bool                waitSemaphores) {
     auto vk = m_device->vkd();
     bool waitSucceeded = false;
 
@@ -409,23 +410,29 @@ namespace dxvk {
       VkResult status = m_lastError.load();
 
       if (status != VK_ERROR_DEVICE_LOST) {
-        std::array<VkSemaphore, 2> semaphores = { m_semaphores.graphics, m_semaphores.transfer };
-        std::array<uint64_t, 2> timelines = { entry.timelines.graphics, entry.timelines.transfer };
+        if (waitSemaphores) {
+          std::array<VkSemaphore, 2> semaphores = { m_semaphores.graphics, m_semaphores.transfer };
+          std::array<uint64_t, 2> timelines = { entry.timelines.graphics, entry.timelines.transfer };
 
-        VkSemaphoreWaitInfo waitInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
-        waitInfo.semaphoreCount = semaphores.size();
-        waitInfo.pSemaphores = semaphores.data();
-        waitInfo.pValues = timelines.data();
+          VkSemaphoreWaitInfo waitInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+          waitInfo.semaphoreCount = semaphores.size();
+          waitInfo.pSemaphores = semaphores.data();
+          waitInfo.pValues = timelines.data();
 
-        // Treat a timeout here as DEVICE_LOST. Sometimes we just don't get
-        // DEVICE_LOST from the driver for some reason.
-        status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
+          // Treat a timeout here as DEVICE_LOST. Sometimes we just don't get
+          // DEVICE_LOST from the driver for some reason.
+          status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
 
-        if (status == VK_SUCCESS) {
+          if (status == VK_SUCCESS) {
+            waitSucceeded = true;
+          } else if (status == VK_TIMEOUT) {
+            Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
+            status = VK_ERROR_DEVICE_LOST;
+          }
+        } else {
+          // finishInline(false) already observed both timelines complete
+          status = VK_SUCCESS;
           waitSucceeded = true;
-        } else if (status == VK_TIMEOUT) {
-          Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
-          status = VK_ERROR_DEVICE_LOST;
         }
       }
 

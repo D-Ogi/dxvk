@@ -35,6 +35,15 @@ namespace dxvk {
       ? std::min(m_info.retainedStorages, MaxRetainedStorages) : 0u;
     m_retained.reserve(m_info.retainedStorages);
 
+    // Precompute local allocation cache eligibility for fast-pop on dynamic discards
+    if (!m_info.dedicatedStorage && !m_info.flags
+     && m_info.size <= DxvkLocalAllocationCache::MaxSize
+     && (m_properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+      m_cacheMemoryTypes = m_allocator->getGlobalBufferMemoryTypeMask(m_info.usage);
+      m_cachePoolIndex = DxvkLocalAllocationCache::computePoolIndex(m_info.size);
+      m_canUseLocalCache = m_cacheMemoryTypes != 0u;
+    }
+
     // Create and assign actual buffer resource
     assignStorage(allocateStorage());
   }
