@@ -969,8 +969,6 @@ namespace dxvk {
   
   
   DxvkMemoryAllocator::~DxvkMemoryAllocator() {
-    auto vk = m_device->vkd();
-
     // Free all resources that are still queued up for relocation
     // before destroying any allocator structures
     m_relocations.clear();
@@ -987,11 +985,13 @@ namespace dxvk {
       freeEmptyChunksInHeap(m_memHeaps[i], VkDeviceSize(-1), high_resolution_clock::time_point());
 
     // Ensure adapter allocation statistics are consistent
-    // when the deivce is being destroyed
-    for (uint32_t i = 0; i < m_memHeapCount; i++) {
-      m_device->notifyMemoryStats(i,
-        -m_adapterHeapStats[i].memoryAllocated,
-        -m_adapterHeapStats[i].memoryUsed);
+    // when the device is being destroyed
+    if (m_device) {
+      for (uint32_t i = 0; i < m_memHeapCount; i++) {
+        m_device->notifyMemoryStats(i,
+          -m_adapterHeapStats[i].memoryAllocated,
+          -m_adapterHeapStats[i].memoryUsed);
+      }
     }
   }
   
@@ -2757,8 +2757,11 @@ namespace dxvk {
   void DxvkMemoryAllocator::requestMakeResident(
           DxvkPagedResource*          resource,
           DxvkAllocationModes         mode) {
+    // Keep the temporary reference outside m_resourceMutex so a rejected
+    // relocation request never destroys the resource under the lock.
+    Rc<DxvkPagedResource> ref(resource);
     std::lock_guard lock(m_resourceMutex);
-    m_relocations.addResource(resource, nullptr, mode, true);
+    m_relocations.addResource(std::move(ref), nullptr, mode, true);
   }
 
 
@@ -3010,7 +3013,8 @@ namespace dxvk {
 
 
   void DxvkMemoryAllocator::moveDefragChunk(
-          DxvkMemoryType&       type) {
+          DxvkMemoryType&       type,
+          small_vector<Rc<DxvkPagedResource>, 64u>& deferredRelease) {
     auto& pool = type.devicePool;
 
     // Ensure that we only process each chunk once
@@ -3024,7 +3028,7 @@ namespace dxvk {
     if (pool.pageAllocator.chunkIsAvailable(chunkIndex))
       return;
 
-    // Set allocation modes depending pn whether the memory type
+    // Set allocation modes depending on whether the memory type
     // is a device-local type or a fallback system memory type.
     DxvkAllocationModes mode(DxvkAllocationMode::NoAllocation);
 
@@ -3053,8 +3057,14 @@ namespace dxvk {
       if (!resource)
         continue;
 
-      // Acquired the resource, add it to the relocation list.
+      // Acquired the resource, add it to the relocation list. If the
+      // request was rejected without consuming resource, defer Rc release
+      // until after m_resourceMutex and m_mutex are unlocked so destroying
+      // the resource cannot self-deadlock in unregisterResource/freeAllocation.
       m_relocations.addResource(std::move(resource), a, mode, false);
+
+      if (resource)
+        deferredRelease.push_back(std::move(resource));
     }
   }
 
@@ -3167,7 +3177,8 @@ namespace dxvk {
 
 
   void DxvkMemoryAllocator::evictResources(
-          DxvkMemoryType&       type) {
+          DxvkMemoryType&       type,
+          small_vector<Rc<DxvkPagedResource>, 64u>& deferredRelease) {
     auto& pool = type.devicePool;
 
     // Doing this on integrated graphics would be harmful, so don't
@@ -3231,10 +3242,15 @@ namespace dxvk {
         if (!resource)
           continue;
 
-        if (resource->requestEviction()) {
-          if (m_relocations.addResource(std::move(resource), a, DxvkAllocationMode::NoDeviceMemory, true))
-            memoryEvicted += a->getMemoryInfo().size;
+        if (resource->requestEviction()
+         && m_relocations.addResource(std::move(resource), a, DxvkAllocationMode::NoDeviceMemory, true)) {
+          memoryEvicted += a->getMemoryInfo().size;
         }
+
+        // Defer dropping any unconsumed Rc until after m_resourceMutex and
+        // m_mutex are released so ~DxvkPagedResource cannot self-deadlock.
+        if (resource)
+          deferredRelease.push_back(std::move(resource));
 
         if (isDedicatedAllocationList && memoryEvicted >= pool.maxChunkSize)
           break;
@@ -3256,7 +3272,7 @@ namespace dxvk {
           pool.pageAllocator.reviveChunk(i);
       }
 
-      moveDefragChunk(type);
+      moveDefragChunk(type, deferredRelease);
     }
   }
 
@@ -3303,12 +3319,21 @@ namespace dxvk {
     else
       m_taskDeadline = m_taskDeadline + Interval;
 
-    std::unique_lock lock(m_mutex);
-    performTimedTasksLocked(currentTime);
+    // Destroy any unconsumed Rc<DxvkPagedResource> references acquired during
+    // defrag or eviction only after both m_resourceMutex and m_mutex are
+    // unlocked so ~DxvkPagedResource cannot self-deadlock.
+    small_vector<Rc<DxvkPagedResource>, 64u> deferredRelease;
+
+    {
+      std::unique_lock lock(m_mutex);
+      performTimedTasksLocked(currentTime, deferredRelease);
+    }
   }
 
 
-  void DxvkMemoryAllocator::performTimedTasksLocked(high_resolution_clock::time_point currentTime) {
+  void DxvkMemoryAllocator::performTimedTasksLocked(
+          high_resolution_clock::time_point currentTime,
+          small_vector<Rc<DxvkPagedResource>, 64u>& deferredRelease) {
     // Re-query current memory budgets
     updateMemoryHeapBudgets();
 
@@ -3328,11 +3353,11 @@ namespace dxvk {
       // do anything about mapped allocations since we rely on pointer
       // stability there.
       for (uint32_t i = 0; i < m_memTypeCount; i++) {
-        moveDefragChunk(m_memTypes[i]);
+        moveDefragChunk(m_memTypes[i], deferredRelease);
         pickDefragChunk(m_memTypes[i]);
 
         if (m_memTypes[i].properties.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-          evictResources(m_memTypes[i]);
+          evictResources(m_memTypes[i], deferredRelease);
       }
     }
   }

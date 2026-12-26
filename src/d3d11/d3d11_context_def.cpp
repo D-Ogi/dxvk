@@ -228,7 +228,9 @@ namespace dxvk {
       } catch (const DxvkError& e) {
         // New storage could not be allocated; nothing was recorded (bc250)
         Logger::err(e.message());
-        pMappedResource->pData = nullptr;
+        pMappedResource->pData      = nullptr;
+        pMappedResource->RowPitch   = 0u;
+        pMappedResource->DepthPitch = 0u;
         return GetErrorResult(e, E_FAIL);
       }
     } else if (likely(MapType == D3D11_MAP_WRITE_NO_OVERWRITE)) {
@@ -310,6 +312,14 @@ namespace dxvk {
     }
 
     auto bufferSlice = pBuffer->AllocSlice(&m_allocationCache);
+
+    if (unlikely(!bufferSlice || !bufferSlice->mapPtr())) {
+      pMappedResource->pData      = nullptr;
+      pMappedResource->RowPitch   = 0u;
+      pMappedResource->DepthPitch = 0u;
+      return E_OUTOFMEMORY;
+    }
+
     pMappedResource->pData        = bufferSlice->mapPtr();
     pMappedResource->RowPitch     = pBuffer->Desc()->ByteWidth;
     pMappedResource->DepthPitch   = pBuffer->Desc()->ByteWidth;
@@ -348,6 +358,14 @@ namespace dxvk {
 
     if (pTexture->GetMapMode() == D3D11_COMMON_TEXTURE_MAP_MODE_DIRECT) {
       auto storage = pTexture->AllocStorage();
+
+      if (unlikely(!storage || !storage->mapPtr())) {
+        pMappedResource->pData      = nullptr;
+        pMappedResource->RowPitch   = 0u;
+        pMappedResource->DepthPitch = 0u;
+        return E_OUTOFMEMORY;
+      }
+
       auto mapPtr = storage->mapPtr();
 
       EmitCs([
@@ -392,11 +410,16 @@ namespace dxvk {
       mapPtr = FindMapEntry(pDstBuffer->GetCookie()).pData;
 
     if (likely(!mapPtr)) {
-      // The caller validates the map mode, so we can
-      // safely ignore the MapBuffer return value here
-      D3D11_MAPPED_SUBRESOURCE mapInfo;
-      MapBuffer(pDstBuffer, &mapInfo);
-      AddMapEntry(pDstBuffer->GetCookie(), mapInfo);
+      D3D11_MAPPED_SUBRESOURCE mapInfo = { };
+      HRESULT hr = MapBuffer(pDstBuffer, &mapInfo);
+
+      if (unlikely(FAILED(hr) || !mapInfo.pData)) {
+        m_device->setDeferredError(hr == E_OUTOFMEMORY
+          ? DxvkDeferredError::OutOfMemory
+          : DxvkDeferredError::Failed);
+        return;
+      }
+
       mapPtr = mapInfo.pData;
     }
 

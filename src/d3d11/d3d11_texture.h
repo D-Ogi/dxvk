@@ -294,7 +294,10 @@ namespace dxvk {
     Rc<DxvkResourceAllocation> DiscardSlice(UINT Subresource) {
       if (Subresource < m_buffers.size()) {
         Rc<DxvkResourceAllocation> slice = m_buffers[Subresource].buffer->allocateStorage();
-        m_buffers[Subresource].slice = slice;
+
+        if (likely(slice != nullptr))
+          m_buffers[Subresource].slice = slice;
+
         return slice;
       } else {
         return nullptr;
@@ -381,7 +384,10 @@ namespace dxvk {
      */
     Rc<DxvkResourceAllocation> DiscardStorage() {
       auto storage = m_image->allocateStorage();
-      m_mapPtr = storage->mapPtr();
+
+      if (likely(storage != nullptr))
+        m_mapPtr = storage->mapPtr();
+
       return storage;
     }
 

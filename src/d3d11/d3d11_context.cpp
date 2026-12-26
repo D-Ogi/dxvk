@@ -6238,6 +6238,11 @@ namespace dxvk {
       auto buffer = AllocInstanceDataBuffer(ShaderStage);
       auto slice = buffer->allocateStorage();
 
+      if (unlikely(!slice || !slice->mapPtr())) {
+        m_device->setDeferredError(DxvkDeferredError::OutOfMemory);
+        return;
+      }
+
       std::memcpy(slice->mapPtr(), state.data.data(),
         state.data.size() * sizeof(D3D11InstanceData));
 

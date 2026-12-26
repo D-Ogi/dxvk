@@ -9,6 +9,7 @@
 #include "dxvk_descriptor.h"
 #include "dxvk_hash.h"
 
+#include "../util/util_small_vector.h"
 #include "../util/util_time.h"
 
 namespace dxvk {
@@ -628,6 +629,7 @@ namespace dxvk {
 
     friend struct DxvkMemoryChunk;
     friend struct DxvkMemoryPerfTestAccess;
+    friend struct DxvkMemoryEvictionTestAccess;
     friend struct ddi::MemoryReporterTestAccess;
     friend class DxvkLocalAllocationCache;
     friend class DxvkSharedAllocationCache;
@@ -1376,6 +1378,7 @@ namespace dxvk {
     friend DxvkResourceAllocation;
     friend DxvkLocalAllocationCache;
     friend DxvkSharedAllocationCache;
+    friend struct DxvkMemoryEvictionTestAccess;
 
     constexpr static uint64_t DedicatedChunkAddress = 1ull << 63u;
 
@@ -1742,6 +1745,11 @@ namespace dxvk {
 
   private:
 
+    // Test-only constructor without a Vulkan device; used by host unit tests
+    // through DxvkMemoryEvictionTestAccess.
+    explicit DxvkMemoryAllocator(std::nullptr_t)
+    : m_device(nullptr) { }
+
     DxvkDevice* m_device;
 
     DxvkSharingModeInfo       m_sharingModeInfo;
@@ -1909,16 +1917,19 @@ namespace dxvk {
             uint32_t              heapIndex);
 
     void moveDefragChunk(
-            DxvkMemoryType&       type);
+            DxvkMemoryType&       type,
+            small_vector<Rc<DxvkPagedResource>, 64u>& deferredRelease);
 
     void pickDefragChunk(
             DxvkMemoryType&       type);
 
     void evictResources(
-            DxvkMemoryType&       type);
+            DxvkMemoryType&       type,
+            small_vector<Rc<DxvkPagedResource>, 64u>& deferredRelease);
 
     void performTimedTasksLocked(
-            high_resolution_clock::time_point currentTime);
+            high_resolution_clock::time_point currentTime,
+            small_vector<Rc<DxvkPagedResource>, 64u>& deferredRelease);
 
     bool enableDefrag() const;
 

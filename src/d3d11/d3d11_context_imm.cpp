@@ -315,8 +315,11 @@ namespace dxvk {
       // every state change, so the resource is not mapped (bc250).
       Logger::err(e.message());
 
-      if (pMappedResource)
-        pMappedResource->pData = nullptr;
+      if (pMappedResource) {
+        pMappedResource->pData      = nullptr;
+        pMappedResource->RowPitch   = 0u;
+        pMappedResource->DepthPitch = 0u;
+      }
 
       return GetErrorResult(e, E_FAIL);
     }
@@ -455,6 +458,42 @@ namespace dxvk {
   }
 
 
+  no_inline HRESULT D3D11ImmediateContext::MapBufferDiscardFallback(
+          D3D11Buffer*                pResource,
+          VkDeviceSize                BufferSize,
+          D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
+    // Discard allocation failed under memory pressure: synchronize the GPU
+    // and reuse the current mapped backing slice in-place if available.
+    auto buffer = pResource->GetBuffer();
+
+    if (likely(buffer != nullptr)) {
+      WaitForResource(*buffer, DxvkCsThread::SynchronizeAll, D3D11_MAP_WRITE, 0u);
+      pResource->RefreshMapPtr();
+    }
+
+    void* mapPtr = pResource->GetMapPtr();
+
+    if (unlikely(!mapPtr)) {
+      pMappedResource->pData      = nullptr;
+      pMappedResource->RowPitch   = 0u;
+      pMappedResource->DepthPitch = 0u;
+      return E_OUTOFMEMORY;
+    }
+
+    if ((m_discardOomFallbackCount++ & 255u) == 0u) {
+      Logger::warn(str::format(
+        "D3D11: Map(WRITE_DISCARD) out of memory for ", BufferSize,
+        " byte buffer, reusing existing slice after GPU sync (count=",
+        m_discardOomFallbackCount, ")"));
+    }
+
+    pMappedResource->pData      = mapPtr;
+    pMappedResource->RowPitch   = BufferSize;
+    pMappedResource->DepthPitch = BufferSize;
+    return S_OK;
+  }
+
+
   HRESULT D3D11ImmediateContext::MapBuffer(
           D3D11Buffer*                pResource,
           D3D11_MAP                   MapType,
@@ -515,7 +554,18 @@ namespace dxvk {
       // Allocate a new backing slice for the buffer and set
       // it as the 'new' mapped slice. This assumes that the
       // only way to invalidate a buffer is by mapping it.
-      auto bufferSlice = pResource->DiscardSlice(&m_allocationCache);
+      Rc<DxvkResourceAllocation> bufferSlice;
+
+      try {
+        bufferSlice = pResource->DiscardSlice(&m_allocationCache);
+      } catch (const DxvkOutOfMemoryError&) {
+        if (unlikely(m_device->isOomInjectionEnabled()))
+          throw;
+      }
+
+      if (unlikely(!bufferSlice || !bufferSlice->mapPtr()))
+        return MapBufferDiscardFallback(pResource, bufferSize, pMappedResource);
+
       pMappedResource->pData      = bufferSlice->mapPtr();
       pMappedResource->RowPitch   = bufferSize;
       pMappedResource->DepthPitch = bufferSize;
@@ -588,35 +638,53 @@ namespace dxvk {
 
       if (doInvalidatePreserve) {
         auto srcPtr = pResource->GetMapPtr();
+        Rc<DxvkResourceAllocation> dstSlice;
 
-        auto dstSlice = pResource->DiscardSlice(nullptr);
-        auto dstPtr = dstSlice->mapPtr();
-
-        EmitCs([
-          cBuffer      = std::move(buffer),
-          cBufferSlice = std::move(dstSlice)
-        ] (DxvkContext* ctx) mutable {
-          ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
-        });
-
-        std::memcpy(dstPtr, srcPtr, bufferSize);
-        pMappedResource->pData      = dstPtr;
-        pMappedResource->RowPitch   = bufferSize;
-        pMappedResource->DepthPitch = bufferSize;
-
-        ThrottleDiscard(bufferSize);
-        return S_OK;
-      } else {
-        if (!WaitForResource(*buffer, sequenceNumber, MapType, MapFlags)) {
-          pMappedResource->pData = nullptr;
-          return DXGI_ERROR_WAS_STILL_DRAWING;
+        try {
+          dstSlice = pResource->DiscardSlice(nullptr);
+        } catch (const DxvkOutOfMemoryError&) {
+          // Fall back to waiting on the existing storage below.
         }
 
-        pMappedResource->pData      = pResource->GetMapPtr();
-        pMappedResource->RowPitch   = bufferSize;
-        pMappedResource->DepthPitch = bufferSize;
-        return S_OK;
+        if (likely(dstSlice && dstSlice->mapPtr() && srcPtr)) {
+          auto dstPtr = dstSlice->mapPtr();
+
+          EmitCs([
+            cBuffer      = std::move(buffer),
+            cBufferSlice = std::move(dstSlice)
+          ] (DxvkContext* ctx) mutable {
+            ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
+          });
+
+          std::memcpy(dstPtr, srcPtr, bufferSize);
+          pMappedResource->pData      = dstPtr;
+          pMappedResource->RowPitch   = bufferSize;
+          pMappedResource->DepthPitch = bufferSize;
+
+          ThrottleDiscard(bufferSize);
+          return S_OK;
+        }
       }
+
+      if (!WaitForResource(*buffer, sequenceNumber, MapType, MapFlags)) {
+        pMappedResource->pData = nullptr;
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+      }
+
+      pResource->RefreshMapPtr();
+      void* mapPtr = pResource->GetMapPtr();
+
+      if (unlikely(!mapPtr)) {
+        pMappedResource->pData      = nullptr;
+        pMappedResource->RowPitch   = 0u;
+        pMappedResource->DepthPitch = 0u;
+        return E_OUTOFMEMORY;
+      }
+
+      pMappedResource->pData      = mapPtr;
+      pMappedResource->RowPitch   = bufferSize;
+      pMappedResource->DepthPitch = bufferSize;
+      return S_OK;
     }
   }
   
@@ -693,9 +761,14 @@ namespace dxvk {
       Rc<DxvkImage> mappedImage = pResource->GetImage();
 
       if (MapType == D3D11_MAP_WRITE_DISCARD) {
+        auto storage = pResource->DiscardStorage();
+
+        if (unlikely(!storage || !storage->mapPtr()))
+          return E_OUTOFMEMORY;
+
         EmitCs([
           cImage = std::move(mappedImage),
-          cStorage = pResource->DiscardStorage()
+          cStorage = std::move(storage)
         ] (DxvkContext* ctx) {
           ctx->invalidateImage(cImage, Rc<DxvkResourceAllocation>(cStorage), VK_IMAGE_LAYOUT_PREINITIALIZED);
         });
@@ -781,8 +854,14 @@ namespace dxvk {
         auto srcSlice = pResource->GetMappedSlice(Subresource);
         auto dstSlice = pResource->DiscardSlice(Subresource);
 
-        auto srcPtr = srcSlice->mapPtr();
+        if (unlikely(!dstSlice || !dstSlice->mapPtr()))
+          return E_OUTOFMEMORY;
+
+        auto srcPtr = srcSlice ? srcSlice->mapPtr() : nullptr;
         auto dstPtr = dstSlice->mapPtr();
+
+        if (unlikely((doFlags & DoPreserve) && !srcPtr))
+          return E_OUTOFMEMORY;
 
         EmitCs([
           cImageBuffer      = std::move(mappedBuffer),
@@ -942,17 +1021,42 @@ namespace dxvk {
     void* mapPtr = nullptr;
 
     if (likely(CopyFlags != D3D11_COPY_NO_OVERWRITE)) {
-      auto bufferSlice = pDstBuffer->DiscardSlice(&m_allocationCache);
-      mapPtr = bufferSlice->mapPtr();
+      Rc<DxvkResourceAllocation> bufferSlice;
 
-      EmitCs([
-        cBuffer      = pDstBuffer->GetBuffer(),
-        cBufferSlice = std::move(bufferSlice)
-      ] (DxvkContext* ctx) mutable {
-        ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
-      });
+      try {
+        bufferSlice = pDstBuffer->DiscardSlice(&m_allocationCache);
+      } catch (const DxvkOutOfMemoryError&) {
+        if (unlikely(m_device->isOomInjectionEnabled()))
+          throw;
+      }
+
+      if (likely(bufferSlice && bufferSlice->mapPtr())) {
+        mapPtr = bufferSlice->mapPtr();
+
+        EmitCs([
+          cBuffer      = pDstBuffer->GetBuffer(),
+          cBufferSlice = std::move(bufferSlice)
+        ] (DxvkContext* ctx) mutable {
+          ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
+        });
+      } else {
+        auto buffer = pDstBuffer->GetBuffer();
+
+        if (likely(buffer != nullptr)) {
+          WaitForResource(*buffer, DxvkCsThread::SynchronizeAll, D3D11_MAP_WRITE, 0u);
+          pDstBuffer->RefreshMapPtr();
+        }
+
+        mapPtr = pDstBuffer->GetMapPtr();
+
+        if (unlikely(!mapPtr))
+          throw DxvkOutOfMemoryError("D3D11: UpdateMappedBuffer out of memory with no mapped slice");
+      }
     } else {
       mapPtr = pDstBuffer->GetMapPtr();
+
+      if (unlikely(!mapPtr))
+        throw DxvkOutOfMemoryError("D3D11: UpdateMappedBuffer NO_OVERWRITE with no mapped slice");
     }
 
     std::memcpy(reinterpret_cast<char*>(mapPtr) + Offset, pSrcData, Length);

@@ -179,9 +179,22 @@ namespace dxvk {
       return m_buffer->allocateStorage(cache);
     }
     
+    static void* SelectDiscardMapPtr(
+            void*                       currentMapPtr,
+      const DxvkResourceAllocation*     allocation) {
+      if (likely(allocation != nullptr)) {
+        void* nextMapPtr = allocation->mapPtr();
+
+        if (likely(nextMapPtr != nullptr))
+          return nextMapPtr;
+      }
+
+      return currentMapPtr;
+    }
+
     Rc<DxvkResourceAllocation> DiscardSlice(DxvkLocalAllocationCache* cache) {
       auto allocation = m_buffer->allocateStorage(cache);
-      m_mapPtr = allocation->mapPtr();
+      m_mapPtr = SelectDiscardMapPtr(m_mapPtr, allocation.ptr());
       return allocation;
     }
 

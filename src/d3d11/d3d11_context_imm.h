@@ -253,6 +253,7 @@ namespace dxvk {
     std::string             m_flushReason;
 
     bool                    m_hasPendingUnresolvedPass = false;
+    uint32_t                m_discardOomFallbackCount  = 0u;
 
     bool TryEmitInlineInvalidateBuffer(
             D3D11Buffer*                pResource,
@@ -267,6 +268,11 @@ namespace dxvk {
             D3D11Buffer*                pResource,
             D3D11_MAP                   MapType,
             UINT                        MapFlags,
+            D3D11_MAPPED_SUBRESOURCE*   pMappedResource);
+
+    no_inline HRESULT MapBufferDiscardFallback(
+            D3D11Buffer*                pResource,
+            VkDeviceSize                BufferSize,
             D3D11_MAPPED_SUBRESOURCE*   pMappedResource);
     
     HRESULT MapImage(
