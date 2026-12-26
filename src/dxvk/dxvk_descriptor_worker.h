@@ -56,20 +56,32 @@ namespace dxvk {
 
 
   /**
+   * \brief Per-descriptor-type probed 16-byte raw buffer descriptor parameters
+   */
+  struct DxvkProbedRawBufferTypeLayout {
+    uint64_t vaAndMask = 0u;
+    uint32_t dw1Mask   = 0u;
+    uint32_t dw3       = 0u;
+  };
+
+
+  /**
    * \brief Probed 16-byte raw buffer descriptor layout
    *
    * Populated at worker construction via a runtime self-probe against
    * \c vkWriteResourceDescriptorsEXT. Valid only when both uniform and
-   * storage buffer descriptors are 16 bytes, encode VA[31:0] in dword 0,
-   * VA[47:32] plus constant upper bits in dword 1, exact or 4-byte-aligned
-   * size in dword 2, a non-zero constant in dword 3, and all zeros for null.
+   * storage buffer descriptors are 16 bytes, pass VA bits [43:4] untouched
+   * with any cleared high bits in [47:44] consistent across all probes,
+   * encode masked VA[31:0] in dword 0, masked VA[47:32] plus constant upper
+   * bits in dword 1, exact or 4-byte-aligned size in dword 2, a non-zero
+   * constant in dword 3 per type, and all zeros for null.
    */
   struct DxvkProbedRawBufferLayout {
-    bool                    valid     = false;
-    uint32_t                dw1Mask   = 0u;
-    uint32_t                dw3       = 0u;
-    uint32_t                sizeAlign = 1u;
-    std::array<uint32_t, 4> nullDesc  = { };
+    bool                          valid     = false;
+    uint32_t                      sizeAlign = 1u;
+    DxvkProbedRawBufferTypeLayout ubo       = { };
+    DxvkProbedRawBufferTypeLayout ssbo      = { };
+    std::array<uint32_t, 4>       nullDesc  = { };
   };
 
 

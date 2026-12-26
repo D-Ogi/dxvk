@@ -1065,13 +1065,7 @@ namespace dxvk {
     if (unlikely(!VertexCount) || IsPredicatedOff())
       return;
 
-    VkDrawIndirectCommand draw = { };
-    draw.vertexCount   = VertexCount;
-    draw.instanceCount = 1u;
-    draw.firstVertex   = StartVertexLocation;
-    draw.firstInstance = 0u;
-
-    BatchDraw(draw);
+    BatchDraw(VertexCount, 1u, StartVertexLocation, 0u);
   }
 
 
@@ -1085,14 +1079,7 @@ namespace dxvk {
     if (unlikely(!IndexCount) || IsPredicatedOff())
       return;
 
-    VkDrawIndexedIndirectCommand draw = { };
-    draw.indexCount    = IndexCount;
-    draw.instanceCount = 1u;
-    draw.firstIndex    = StartIndexLocation;
-    draw.vertexOffset  = BaseVertexLocation;
-    draw.firstInstance = 0u;
-
-    BatchDrawIndexed(draw);
+    BatchDrawIndexed(IndexCount, 1u, StartIndexLocation, BaseVertexLocation, 0u);
   }
 
 
@@ -1107,13 +1094,7 @@ namespace dxvk {
     if (unlikely(!VertexCountPerInstance || !InstanceCount) || IsPredicatedOff())
       return;
 
-    VkDrawIndirectCommand draw = { };
-    draw.vertexCount   = VertexCountPerInstance;
-    draw.instanceCount = InstanceCount;
-    draw.firstVertex   = StartVertexLocation;
-    draw.firstInstance = StartInstanceLocation;
-
-    BatchDraw(draw);
+    BatchDraw(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
   }
 
 
@@ -1129,14 +1110,7 @@ namespace dxvk {
     if (unlikely(!IndexCountPerInstance || !InstanceCount) || IsPredicatedOff())
       return;
 
-    VkDrawIndexedIndirectCommand draw = { };
-    draw.indexCount    = IndexCountPerInstance;
-    draw.instanceCount = InstanceCount;
-    draw.firstIndex    = StartIndexLocation;
-    draw.vertexOffset  = BaseVertexLocation;
-    draw.firstInstance = StartInstanceLocation;
-
-    BatchDrawIndexed(draw);
+    BatchDrawIndexed(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
   }
 
 
@@ -3598,51 +3572,66 @@ namespace dxvk {
 
   template<typename ContextType>
   void D3D11CommonContext<ContextType>::BatchDraw(
-    const VkDrawIndirectCommand&            draw) {
+          uint32_t                        vertexCount,
+          uint32_t                        instanceCount,
+          uint32_t                        firstVertex,
+          uint32_t                        firstInstance) {
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
-    // Batch consecutive draws if there are no state changes
-    if (m_csDataType == D3D11CmdType::Draw) {
-      auto* drawInfo = m_csChunk->pushData(m_csData, 1u);
+    // Batch consecutive draws if there are no state changes. Writing scalar
+    // parameters directly into the CS chunk avoids a 16-byte SIMD copy over
+    // caller scalar stack stores (STLF stall).
+    void* drawInfo = nullptr;
 
-      if (likely(drawInfo)) {
-        new (drawInfo) VkDrawIndirectCommand(draw);
-        return;
-      }
+    if (m_csDataType == D3D11CmdType::Draw)
+      drawInfo = m_csChunk->pushData(m_csData, 1u);
+
+    if (likely(!drawInfo)) {
+      EmitCsCmd<VkDrawIndirectCommand>(D3D11CmdType::Draw, 1u,
+        [] (DxvkContext* ctx, const VkDrawIndirectCommand* draws, size_t count) {
+          ctx->draw(count, draws);
+        });
+
+      drawInfo = m_csData->first();
     }
 
-    EmitCsCmd<VkDrawIndirectCommand>(D3D11CmdType::Draw, 1u,
-      [] (DxvkContext* ctx, const VkDrawIndirectCommand* draws, size_t count) {
-        ctx->draw(count, draws);
-      });
-
-    new (m_csData->first()) VkDrawIndirectCommand(draw);
+    new (drawInfo) VkDrawIndirectCommand {
+      vertexCount, instanceCount, firstVertex, firstInstance
+    };
   }
 
 
   template<typename ContextType>
   void D3D11CommonContext<ContextType>::BatchDrawIndexed(
-    const VkDrawIndexedIndirectCommand&     draw) {
+          uint32_t                        indexCount,
+          uint32_t                        instanceCount,
+          uint32_t                        firstIndex,
+          int32_t                         vertexOffset,
+          uint32_t                        firstInstance) {
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
-    // Batch consecutive draws if there are no state changes
-    if (m_csDataType == D3D11CmdType::DrawIndexed) {
-      auto* drawInfo = m_csChunk->pushData(m_csData, 1u);
+    // Batch consecutive draws if there are no state changes. Writing scalar
+    // parameters directly into the CS chunk avoids a 16-byte SIMD copy over
+    // caller scalar stack stores (STLF stall).
+    void* drawInfo = nullptr;
 
-      if (likely(drawInfo)) {
-        new (drawInfo) VkDrawIndexedIndirectCommand(draw);
-        return;
-      }
+    if (m_csDataType == D3D11CmdType::DrawIndexed)
+      drawInfo = m_csChunk->pushData(m_csData, 1u);
+
+    if (likely(!drawInfo)) {
+      EmitCsCmd<VkDrawIndexedIndirectCommand>(D3D11CmdType::DrawIndexed, 1u,
+        [] (DxvkContext* ctx, const VkDrawIndexedIndirectCommand* draws, size_t count) {
+          ctx->drawIndexed(count, draws);
+        });
+
+      drawInfo = m_csData->first();
     }
 
-    EmitCsCmd<VkDrawIndexedIndirectCommand>(D3D11CmdType::DrawIndexed, 1u,
-      [] (DxvkContext* ctx, const VkDrawIndexedIndirectCommand* draws, size_t count) {
-        ctx->drawIndexed(count, draws);
-      });
-
-    new (m_csData->first()) VkDrawIndexedIndirectCommand(draw);
+    new (drawInfo) VkDrawIndexedIndirectCommand {
+      indexCount, instanceCount, firstIndex, vertexOffset, firstInstance
+    };
   }
 
 

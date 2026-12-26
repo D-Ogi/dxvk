@@ -119,8 +119,11 @@ namespace dxvk {
          && probeRawBufferDescriptorLayout(uboSize, ssboSize, &writeBufferDescriptorsGeneric, m_probedRawBuffer)) {
           Logger::info(str::format(
             "DxvkDescriptorCopyWorker: probed inline raw buffer descriptor fast path "
-            "(dw1Mask=0x", std::hex, m_probedRawBuffer.dw1Mask,
-            ", dw3=0x", m_probedRawBuffer.dw3,
+            "(uboVaMask=0x", std::hex, m_probedRawBuffer.ubo.vaAndMask,
+            ", ssboVaMask=0x", m_probedRawBuffer.ssbo.vaAndMask,
+            ", uboDw1Mask=0x", m_probedRawBuffer.ubo.dw1Mask,
+            ", uboDw3=0x", m_probedRawBuffer.ubo.dw3,
+            ", ssboDw3=0x", m_probedRawBuffer.ssbo.dw3,
             ", align=", std::dec, m_probedRawBuffer.sizeAlign, ")"));
           return &writeBufferDescriptorsProbedInline;
         }
@@ -156,7 +159,10 @@ namespace dxvk {
 
     // Cover every VA bit in [47:4] (both 0 and 1 across the 4 non-zero cases),
     // verify both 4-byte-aligned and unaligned sizes, and check the null descriptor.
-    static constexpr uint64_t ProbedVaMask = 0x0000FFFFFFFFFFF0ull;
+    // Bits [43:4] must always pass through untouched; drivers may deterministically
+    // clear high control bits in [47:44] (e.g. RADV PRT bit 46 on UBO descriptors).
+    static constexpr uint64_t ProbedVaMask              = 0x0000FFFFFFFFFFF0ull;
+    static constexpr uint64_t RequiredPassThroughVaMask = 0x00000FFFFFFFFFF0ull;
     static constexpr std::array<ProbeCase, 5u> Cases = {{
       { 0x0000123456789AB0ull, 0x00000100u, false },
       { 0x0000FEDCBA987600ull, 0x00002000u, false },
@@ -206,53 +212,76 @@ namespace dxvk {
       return d;
     };
 
-    // Derive candidate layout from UBO case 0 and unaligned UBO case 3
-    const auto d0 = readDwords(outputs[0u]);
-    if (d0[0u] != uint32_t(Cases[0u].va))
-      return false;
-    if ((d0[1u] & 0xFFFFu) != uint32_t(Cases[0u].va >> 32u))
-      return false;
-    if (d0[2u] != Cases[0u].size)
-      return false;
-    if (d0[3u] == 0u)
-      return false;
-
-    const uint32_t dw1Mask = d0[1u] & ~0xFFFFu;
-    const uint32_t dw3     = d0[3u];
-
-    const auto d3 = readDwords(outputs[3u]);
+    // Derive shared size alignment from unaligned UBO case 3
+    const auto uboD3 = readDwords(outputs[3u]);
     uint32_t sizeAlign = 0u;
-    if (d3[2u] == Cases[3u].size)
+    if (uboD3[2u] == Cases[3u].size)
       sizeAlign = 1u;
-    else if (d3[2u] == ((Cases[3u].size + 3u) & ~3u))
+    else if (uboD3[2u] == ((Cases[3u].size + 3u) & ~3u))
       sizeAlign = 4u;
     else
       return false;
 
-    // Validate every UBO and SSBO probe against the derived layout
-    idx = 0u;
-    for (size_t t = 0u; t < Types.size(); t++) {
-      for (const auto& c : Cases) {
-        const auto d = readDwords(outputs[idx++]);
+    auto validateType = [&] (size_t typeIndex, DxvkProbedRawBufferTypeLayout& outType) -> bool {
+      const size_t base = typeIndex * Cases.size();
+      const auto d0 = readDwords(outputs[base]);
 
-        if (c.isNull) {
+      if (d0[2u] != Cases[0u].size || d0[3u] == 0u)
+        return false;
+
+      const uint32_t dw1Mask = d0[1u] & ~0xFFFFu;
+      const uint32_t dw3     = d0[3u];
+
+      // Determine which high VA bits in [47:44] (if any) the driver clears.
+      uint64_t clearedBits = 0u;
+      for (size_t c = 0u; c < 4u; c++) {
+        const auto d = readDwords(outputs[base + c]);
+        const uint64_t gotVa = uint64_t(d[0u]) | (uint64_t(d[1u] & 0xFFFFu) << 32u);
+
+        if ((gotVa & ~Cases[c].va) != 0u)
+          return false;
+
+        clearedBits |= (Cases[c].va & ~gotVa);
+      }
+
+      const uint64_t vaAndMask = ProbedVaMask & ~clearedBits;
+      if ((vaAndMask & RequiredPassThroughVaMask) != RequiredPassThroughVaMask)
+        return false;
+
+      // Validate all 5 probe cases for this descriptor type against the derived parameters
+      for (size_t c = 0u; c < Cases.size(); c++) {
+        const auto d = readDwords(outputs[base + c]);
+
+        if (Cases[c].isNull) {
           if (d[0u] != 0u || d[1u] != 0u || d[2u] != 0u || d[3u] != 0u)
             return false;
         } else {
-          const uint32_t expectedDw0 = uint32_t(c.va);
-          const uint32_t expectedDw1 = (uint32_t(c.va >> 32u) & 0xFFFFu) | dw1Mask;
-          const uint32_t expectedDw2 = (c.size + (sizeAlign - 1u)) & ~(sizeAlign - 1u);
+          const uint64_t maskedVa    = Cases[c].va & vaAndMask;
+          const uint32_t expectedDw0 = uint32_t(maskedVa);
+          const uint32_t expectedDw1 = (uint32_t(maskedVa >> 32u) & 0xFFFFu) | dw1Mask;
+          const uint32_t expectedDw2 = (Cases[c].size + (sizeAlign - 1u)) & ~(sizeAlign - 1u);
 
           if (d[0u] != expectedDw0 || d[1u] != expectedDw1 || d[2u] != expectedDw2 || d[3u] != dw3)
             return false;
         }
       }
-    }
+
+      outType.vaAndMask = vaAndMask;
+      outType.dw1Mask   = dw1Mask;
+      outType.dw3       = dw3;
+      return true;
+    };
+
+    DxvkProbedRawBufferTypeLayout uboLayout  = { };
+    DxvkProbedRawBufferTypeLayout ssboLayout = { };
+
+    if (!validateType(0u, uboLayout) || !validateType(1u, ssboLayout))
+      return false;
 
     outLayout.valid     = true;
-    outLayout.dw1Mask   = dw1Mask;
-    outLayout.dw3       = dw3;
     outLayout.sizeAlign = sizeAlign;
+    outLayout.ubo       = uboLayout;
+    outLayout.ssbo      = ssboLayout;
     outLayout.nullDesc  = { 0u, 0u, 0u, 0u };
     return true;
   }
@@ -404,9 +433,9 @@ namespace dxvk {
       auto& descriptor = descriptors[i];
       const auto& buffer = bufferInfos[i];
 
-      const bool supportedType =
-        buffer.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ||
-        buffer.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      const bool isUbo = buffer.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      const bool supportedType = isUbo
+        || buffer.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 
       if (unlikely(!supportedType
                 || (buffer.size
@@ -420,10 +449,12 @@ namespace dxvk {
       std::array<uint32_t, 4u> rawDescriptor;
 
       if (likely(buffer.size)) {
-        rawDescriptor[0u] = uint32_t(buffer.gpuAddress);
-        rawDescriptor[1u] = (uint32_t(buffer.gpuAddress >> 32u) & 0xFFFFu) | layout.dw1Mask;
+        const auto& typeLayout = isUbo ? layout.ubo : layout.ssbo;
+        const uint64_t maskedVa = buffer.gpuAddress & typeLayout.vaAndMask;
+        rawDescriptor[0u] = uint32_t(maskedVa);
+        rawDescriptor[1u] = (uint32_t(maskedVa >> 32u) & 0xFFFFu) | typeLayout.dw1Mask;
         rawDescriptor[2u] = (buffer.size + alignMask) & ~alignMask;
-        rawDescriptor[3u] = layout.dw3;
+        rawDescriptor[3u] = typeLayout.dw3;
       } else {
         rawDescriptor = layout.nullDesc;
       }

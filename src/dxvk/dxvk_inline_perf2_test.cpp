@@ -567,17 +567,19 @@ namespace {
   }
 
   struct MockRawDriverConfig {
-    uint32_t dw1Mask        = 0u;
-    uint32_t dw3Ubo         = 0x31016FACu;
-    uint32_t dw3Ssbo        = 0x31016FACu;
-    uint32_t sizeAlign      = 4u;
-    bool     corruptDw0     = false;
-    bool     clearVaBit40   = false;
-    bool     shiftSizeGfx13 = false;
-    bool     varyDw3        = false;
-    bool     nonZeroNull    = false;
-    uint32_t callCount      = 0u;
-    uint32_t entryCount     = 0u;
+    uint32_t dw1Mask              = 0u;
+    uint32_t dw3Ubo               = 0x31016FACu;
+    uint32_t dw3Ssbo              = 0x31016FACu;
+    uint32_t sizeAlign            = 4u;
+    bool     corruptDw0           = false;
+    bool     clearVaBit40         = false;
+    bool     clearUboVaBit46      = false;
+    bool     inconsistentBit46    = false;
+    bool     shiftSizeGfx13       = false;
+    bool     varyDw3              = false;
+    bool     nonZeroNull          = false;
+    uint32_t callCount            = 0u;
+    uint32_t entryCount           = 0u;
   };
 
   MockRawDriverConfig g_mockDriver = { };
@@ -601,6 +603,10 @@ namespace {
         uint64_t va = b.gpuAddress;
         if (g_mockDriver.clearVaBit40 && b.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER))
           va &= ~(1ull << 40u);
+        if (g_mockDriver.clearUboVaBit46 && b.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER))
+          va &= ~(1ull << 46u);
+        if (g_mockDriver.inconsistentBit46 && i == 1u && b.descriptorType == uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER))
+          va &= ~(1ull << 46u);
 
         uint32_t dw0 = uint32_t(va);
         if (g_mockDriver.corruptDw0)
@@ -648,8 +654,12 @@ namespace {
       CHECK(g_mockDriver.entryCount == 10u);
 
       const auto& probed = worker.getProbedRawBufferLayout();
-      CHECK(probed.dw1Mask == 0u);
-      CHECK(probed.dw3 == 0x31016FACu);
+      CHECK(probed.ubo.vaAndMask == 0x0000FFFFFFFFFFF0ull);
+      CHECK(probed.ssbo.vaAndMask == 0x0000FFFFFFFFFFF0ull);
+      CHECK(probed.ubo.dw1Mask == 0u);
+      CHECK(probed.ssbo.dw1Mask == 0u);
+      CHECK(probed.ubo.dw3 == 0x31016FACu);
+      CHECK(probed.ssbo.dw3 == 0x31016FACu);
       CHECK(probed.sizeAlign == 4u);
 
       // Reset counters: steady-state writes must make ZERO driver calls.
@@ -736,19 +746,54 @@ namespace {
       CHECK(std::memcmp(alignGuardOut.data(), refAlignOut.data(), SetSize) == 0);
     }
 
-    // 2. Positive GFX11 (Legion Go gfx1103) layout with distinct dw3 and non-zero dw1Mask.
+    // 2. Positive RADV has_smem_with_null_prt_bug layout (UBO clears bit 46, SSBO keeps bit 46).
     {
       g_mockDriver = { };
       g_mockDriver.dw1Mask = 0x00020000u;
       g_mockDriver.dw3Ubo  = 0x31002FACu;
-      g_mockDriver.dw3Ssbo = 0x31002FACu;
+      g_mockDriver.dw3Ssbo = 0x31016FACu;
       g_mockDriver.sizeAlign = 4u;
+      g_mockDriver.clearUboVaBit46 = true;
 
       DxvkDescriptorCopyWorker worker(&mockRawDriverWrite, 16u, 16u);
       CHECK(worker.usesProbedRawBufferWriter());
-      CHECK(worker.getProbedRawBufferLayout().dw1Mask == 0x00020000u);
-      CHECK(worker.getProbedRawBufferLayout().dw3 == 0x31002FACu);
-      CHECK(worker.getProbedRawBufferLayout().sizeAlign == 4u);
+      const auto& probed = worker.getProbedRawBufferLayout();
+      CHECK(probed.ubo.vaAndMask  == 0x0000BFFFFFFFFFF0ull);
+      CHECK(probed.ssbo.vaAndMask == 0x0000FFFFFFFFFFF0ull);
+      CHECK(probed.ubo.dw1Mask    == 0x00020000u);
+      CHECK(probed.ssbo.dw1Mask   == 0x00020000u);
+      CHECK(probed.ubo.dw3        == 0x31002FACu);
+      CHECK(probed.ssbo.dw3       == 0x31016FACu);
+      CHECK(probed.sizeAlign      == 4u);
+
+      g_mockDriver.callCount = 0u;
+      g_mockDriver.entryCount = 0u;
+
+      // Include bit 46 = 1 in both UBO and SSBO VAs to verify bit-for-bit parity.
+      const std::array<DxvkDescriptorCopyBuffer, 4> prtBufs = {{
+        { 0x00004123456789A0ull, 80u,  0u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) },
+        { 0x00004123456789A0ull, 257u, 1u, uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) },
+        { 0x0000FEDCBA987600ull, 128u, 2u, uint16_t(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) },
+        { 0x0000FEDCBA987600ull, 128u, 3u, uint16_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) },
+      }};
+
+      alignas(64) std::array<uint8_t, SetSize> probedOut;
+      probedOut.fill(0xCCu);
+      auto e = worker.allocEntry(&layout, probedOut.data(), 4u, 4u);
+      for (uint32_t j = 0u; j < 4u; j++) {
+        e.descriptors[j] = nullptr;
+        e.buffers[j] = prtBufs[j];
+      }
+      worker.getSyncHandle();
+      CHECK(g_mockDriver.callCount == 0u);
+
+      DxvkDescriptor refDescs[4] = { };
+      mockRawDriverWrite(nullptr, refDescs, 4u, prtBufs.data());
+      const DxvkDescriptor* refPtrs[4] = { &refDescs[0], &refDescs[1], &refDescs[2], &refDescs[3] };
+      alignas(64) std::array<uint8_t, SetSize> refOut;
+      refOut.fill(0xDDu);
+      layout.update(refOut.data(), refPtrs);
+      CHECK(std::memcmp(probedOut.data(), refOut.data(), SetSize) == 0);
     }
 
     // 3. Positive exact-size (align=1) layout.
@@ -761,7 +806,7 @@ namespace {
       CHECK(worker.getProbedRawBufferLayout().sizeAlign == 1u);
     }
 
-    // 4. Negative controls: every layout deviation must reject the probe and fall back.
+    // 4. Negative controls: every unsafe layout deviation must reject the probe and fall back.
     auto checkRejected = [] (const MockRawDriverConfig& cfg, uint32_t uboSize, uint32_t ssboSize) {
       g_mockDriver = cfg;
       DxvkDescriptorCopyWorker worker(&mockRawDriverWrite, uboSize, ssboSize);
@@ -774,8 +819,10 @@ namespace {
 
     // Mismatched dw0
     { MockRawDriverConfig c; c.corruptDw0 = true; checkRejected(c, 16u, 16u); }
-    // Cleared VA bit (has_smem_with_null_prt_bug)
+    // Truncating VA bit 40 (< bit 44): must fail closed!
     { MockRawDriverConfig c; c.clearVaBit40 = true; checkRejected(c, 16u, 16u); }
+    // Non-deterministic / inconsistent clearing of bit 46 across probes: must fail closed!
+    { MockRawDriverConfig c; c.inconsistentBit46 = true; checkRejected(c, 16u, 16u); }
     // Shifted size (GFX13 num_records >> 7)
     { MockRawDriverConfig c; c.shiftSizeGfx13 = true; checkRejected(c, 16u, 16u); }
     // Varying dw3 across probes
@@ -784,8 +831,6 @@ namespace {
     { MockRawDriverConfig c; c.dw3Ubo = 0u; c.dw3Ssbo = 0u; checkRejected(c, 16u, 16u); }
     // Non-zero null descriptor
     { MockRawDriverConfig c; c.nonZeroNull = true; checkRejected(c, 16u, 16u); }
-    // UBO vs SSBO dw3 mismatch
-    { MockRawDriverConfig c; c.dw3Ssbo = 0x12345678u; checkRejected(c, 16u, 16u); }
 
     // 5. Cross-range batching in processBlock (generic fallback path).
     {
