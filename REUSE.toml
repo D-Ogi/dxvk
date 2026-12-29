@@ -1,0 +1,14 @@
+# REUSE 3.3. The package of this fork. Every file of D-Ogi in this fork names its licence in its own
+# first lines, and a file whose bytes another program writes names it in the `<name>.license` file
+# beside it, so this file holds no entry for a single path.
+#
+# tools/quality/licence_tags.py of https://github.com/D-Ogi/amdgpu-wddm reads this file. It never
+# changes a file that an entry here matches, and its gate fails when an entry matches no file.
+#
+# This file states the licence of the files of D-Ogi only. A DXVK file that D-Ogi did not change
+# keeps the terms that it states itself.
+
+version = 1
+SPDX-PackageName = "dxvk, the fork for Nagi (amdgpu-wddm)"
+SPDX-PackageSupplier = "D-Ogi <6542335+D-Ogi@users.noreply.github.com>"
+SPDX-PackageDownloadLocation = "https://github.com/D-Ogi/dxvk"
