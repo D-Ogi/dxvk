@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # amdgpu_wddm_dxvk.dll: DXVK as the engine behind the BC-250 system D3D10/11 user-mode driver.
 # The DLL contains the same D3D10/11 implementation as d3d11.dll plus the engine object in this directory,
 # and exports two functions (amdgpu_wddm_dxvk.def): the engine functions and, from ABI 1.5, the dxgi.* options of DXVK's

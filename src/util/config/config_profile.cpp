@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // amdgpu-wddm: the machine-wide profile file of DXVK options (docs/design/app-profiles.md in amdgpu-wddm).
 //
 //   <system drive>\ProgramData\amdgpu-wddm\profiles\dxvk.conf

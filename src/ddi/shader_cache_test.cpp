@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 /* Host gate of the persistent shader cache (DxvkShaderCache), on a directory of captured DXBC
  * containers. No GPU, no Vulkan device and no lab: every claim here is about the cache, and the
  * cache touches no GPU object.

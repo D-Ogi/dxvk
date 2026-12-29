@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #pragma once
 
 // The colour transform of the video processor blit: one affine 3x4 matrix from the

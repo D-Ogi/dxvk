@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """BD-167: the amdgpu-wddm release flavour of DXVK compiles no lookup of a forbidden override variable.
 
     python src/ddi/release_flavour_test.py [--root <dxvk source tree>]

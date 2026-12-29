@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // PROVENANCE: DXVK fork D-Ogi/dxvk, MIT; process policy derived from 95bcef23.
 #include <array>
 #include <vector>

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // PROVENANCE: DXVK fork D-Ogi/dxvk, MIT.
 //
 // Host test of the directory limit of the D3D11 IR cache (src/dxvk/dxvk_shader_cache_quota.h).

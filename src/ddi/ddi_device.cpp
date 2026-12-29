@@ -1,3 +1,8 @@
+// Parts of this file come from DXVK, src/d3d11/d3d11_device.cpp and src/d3d11/d3d11_interop.cpp,
+// which carry no notice of their own: DXVK states the zlib licence once, in LICENSE.
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: Zlib AND PolyForm-Noncommercial-1.0.0
+
 #include "ddi_device.h"
 
 #include "../d3d11/d3d11_buffer.h"

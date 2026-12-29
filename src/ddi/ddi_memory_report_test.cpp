@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Host unit test for dxvk::ddi::MemoryReporter (B2):
 //  1. Offset-only fast path (same VkDeviceMemory, reporting OFF): zero extra
 //     ResolveMemory calls, zero events, exact latest offset visible to Read()/Report().

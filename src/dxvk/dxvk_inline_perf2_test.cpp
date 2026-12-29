@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Host unit test for inline performance wave 2:
 //  1. DxvkDescriptorCopyWorker scalar block reset + bufferCount == 0 callback skip.
 //  2. DxvkSharedAllocationCache::freeAllocationChain and DxvkMemoryAllocator::releaseAllocationBatch.

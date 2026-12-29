@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // amdgpu-wddm: host test of the machine profile file (config_profile.cpp). Built and run by config_profile_test.py.
 //   1. what the profile parser reads and what it refuses;
 //   2. a section applies to its executable only, and the precedence of DxvkInstance: the user configuration

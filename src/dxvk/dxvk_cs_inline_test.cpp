@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // PROVENANCE: DXVK fork D-Ogi/dxvk, zlib/libpng licence (see LICENSE).
 //
 // Host test of inline CS chunk fast-path (dispatchChunkInPlace + execSingleUse):

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Host unit test for DXVK OOM & eviction stability fixes:
 //  1. DxvkMemoryAllocator::evictResources() defers Rc<DxvkPagedResource>
 //     destruction until after m_resourceMutex and m_mutex are released when

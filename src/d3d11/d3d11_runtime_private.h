@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #pragma once
 
 // GENERATED FILE, do not edit. Generator: gen_d3d11_private.py (BD-241), from the Windows d3d11.dll

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Offline positive control for amdgpu_wddm_dxvk.dll (engine ABI 1.4) on any Vulkan 1.3 GPU. No window; exits.
 //
 // Plays the UMD shell: owns the VkInstance and VkDevice (E1), creates the device from the engine's
