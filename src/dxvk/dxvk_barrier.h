@@ -1,3 +1,5 @@
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
+
 #pragma once
 
 #include <utility>
@@ -302,6 +304,7 @@ namespace dxvk {
   public:
 
     DxvkBarrierBatch(const DxvkDevice& device, DxvkCmdBuffer cmdBuffer);
+    explicit DxvkBarrierBatch(DxvkCmdBuffer cmdBuffer, bool keepImageBarriers = false);
     ~DxvkBarrierBatch();
 
     /**
@@ -401,6 +404,22 @@ namespace dxvk {
       }
 
       return false;
+    }
+
+    /**
+     * \brief Returns pending image memory barriers
+     * \returns Pending image memory barriers in this batch
+     */
+    const std::vector<VkImageMemoryBarrier2>& imageBarriers() const {
+      return m_imageBarriers;
+    }
+
+    /**
+     * \brief Returns the accumulated global memory barrier
+     * \returns Accumulated memory barrier in this batch
+     */
+    const VkMemoryBarrier2& memoryBarrier() const {
+      return m_memoryBarrier;
     }
 
   private:

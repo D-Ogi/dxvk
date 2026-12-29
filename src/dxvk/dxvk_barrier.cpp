@@ -1,3 +1,5 @@
+// Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
+
 #include "dxvk_barrier.h"
 #include "dxvk_device.h"
 
@@ -434,6 +436,10 @@ namespace dxvk {
 
   DxvkBarrierBatch::DxvkBarrierBatch(const DxvkDevice& device, DxvkCmdBuffer cmdBuffer)
   : m_cmdBuffer(cmdBuffer), m_keepImageBarriers(device.perfHints().preferRenderPassOps) { }
+
+
+  DxvkBarrierBatch::DxvkBarrierBatch(DxvkCmdBuffer cmdBuffer, bool keepImageBarriers)
+  : m_cmdBuffer(cmdBuffer), m_keepImageBarriers(keepImageBarriers) { }
 
 
   DxvkBarrierBatch::~DxvkBarrierBatch() {
