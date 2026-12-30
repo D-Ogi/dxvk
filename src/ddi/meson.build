@@ -18,11 +18,25 @@ ddi_src = [
 # Keep the PDB private; REF/ICF preserve the release linker's dead-code and folding policy.
 ddi_cache_identity_link_args = dxvk_is_msvc ? ['/DEBUG:FULL', '/OPT:REF', '/OPT:ICF'] : []
 
+ddi_dll_entry_link_with = []
+ddi_dll_entry_link_args = []
+if platform == 'windows' and dxvk_is_msvc
+  dxvk_wddm2_dll_entry_lib = static_library('dxvk_wddm2_dll_entry',
+    files('ddi_dll_entry.c'),
+    install : false,
+  )
+  ddi_dll_entry_link_with = [ dxvk_wddm2_dll_entry_lib ]
+  ddi_dll_entry_link_args = [
+    cpu_family == 'x86' ? '/ENTRY:dxvk_wddm2_dll_entry@12' : '/ENTRY:dxvk_wddm2_dll_entry',
+  ]
+endif
+
 amdgpu_wddm_dxvk_dll = shared_library('amdgpu_wddm_dxvk', d3d11_engine_src + ddi_src,
     glsl_generator.process(d3d11_engine_shaders),
   dependencies        : [ lib_gdi32, lib_dxgi, lib_advapi32, lib_shell32, lib_ole32, lib_uuid, dxvk_dep, dxbc_spirv_dep ],
   include_directories : dxvk_include_path,
-  link_args           : ddi_cache_identity_link_args,
+  link_with           : ddi_dll_entry_link_with,
+  link_args           : ddi_cache_identity_link_args + ddi_dll_entry_link_args,
   install             : true,
   vs_module_defs      : 'amdgpu_wddm_dxvk.def',
   name_prefix         : '',
@@ -94,3 +108,39 @@ executable('amdgpu_wddm_dxvk_engine_test', 'engine_test.cpp',
   include_directories : include_directories('../../include/vulkan/include'),
   install             : false,
 )
+
+if platform == 'windows' and dxvk_is_msvc
+  # Host regression test of the process-exit DLL_PROCESS_DETACH PE entry wrapper and
+  # two-process shader cache durability across ExitProcess (no GPU, CREATE_NO_WINDOW).
+  ddi_dll_detach_helper_patched = shared_library('amdgpu_wddm_dxvk_dll_detach_helper_patched',
+    files('ddi_dll_detach_helper.cpp'),
+    link_with   : ddi_dll_entry_link_with,
+    link_args   : ddi_dll_entry_link_args,
+    install     : false,
+    name_prefix : '',
+  )
+
+  ddi_dll_detach_helper_unpatched = shared_library('amdgpu_wddm_dxvk_dll_detach_helper_unpatched',
+    files('ddi_dll_detach_helper.cpp'),
+    install     : false,
+    name_prefix : '',
+  )
+
+  ddi_dll_detach_test = executable('amdgpu_wddm_dxvk_dll_detach_test',
+    ['ddi_dll_detach_test.cpp', 'shader_cache_policy.cpp'],
+    dependencies        : [ lib_gdi32, lib_dxgi, lib_advapi32, lib_shell32, lib_ole32, lib_uuid,
+                            cpp.find_library('psapi'), dxvk_dep, util_dep, dxbc_spirv_dep ],
+    include_directories : dxvk_include_path,
+    link_args           : ddi_cache_identity_link_args,
+    install             : false,
+  )
+
+  test('ddi-dll-detach', ddi_dll_detach_test,
+    args : [
+      amdgpu_wddm_dxvk_dll,
+      ddi_dll_detach_helper_patched,
+      ddi_dll_detach_helper_unpatched,
+    ],
+    timeout : 60,
+  )
+endif
