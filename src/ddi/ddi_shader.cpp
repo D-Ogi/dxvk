@@ -193,7 +193,7 @@ namespace dxvk::ddi {
   // entry. A register used on two streams has one entry per stream, and the runtime lists them in stream order.
   //
   // For a stream output shader, the runtime leaves out the outputs of each stream that does not go to the
-  // rasterizer. With D3D11_SO_NO_RASTERIZED_STREAM the signature is empty (BD-593). The stream output declaration
+  // rasterizer. With D3D11_SO_NO_RASTERIZED_STREAM the signature is empty. The stream output declaration
   // still names those registers, so AddMissing makes an entry of each declared output that no entry has taken.
   static void CompleteOutputs(
     const std::vector<uint8_t>&                     ProgramChunk,

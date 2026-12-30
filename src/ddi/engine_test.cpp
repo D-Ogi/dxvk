@@ -6642,7 +6642,7 @@ int main(int argc, char** argv) {
     CheckHr(engine->CreateShader(&vsCodeDesc, IID_PPV_ARGS(&soVsCode)), "CreateShader (stream output, VS code)");
     CheckHr(engine->CreateShader(&rastDesc, IID_PPV_ARGS(&soRast)), "CreateShader (stream output, rasterized stream 0)");
 
-    // Without a rasterized stream, the runtime gives a program with an empty output signature (BD-593)
+    // Without a rasterized stream, the runtime gives a program with an empty output signature
     BC250_DXVK_SHADER_DESC vsNoOutputsDesc = vsCodeDesc;
     vsNoOutputsDesc.Output = { };
     Microsoft::WRL::ComPtr<ID3D11GeometryShader> soVsNoOutputs;
@@ -6963,7 +6963,7 @@ int main(int argc, char** argv) {
     }
 
     // The runtime leaves the outputs of the streams that do not go to the rasterizer out of the signature. With
-    // D3D11_SO_NO_RASTERIZED_STREAM the signature is empty (BD-593: read at the DDI entry in HLK WGF11Interfaces),
+    // D3D11_SO_NO_RASTERIZED_STREAM the signature is empty (observed at the DDI entry in HLK WGF11Interfaces),
     // and the program still declares each output that the stream output declaration names.
     Microsoft::WRL::ComPtr<ID3D11GeometryShader> gsNoOutputs, gsOneStream[2];
 
